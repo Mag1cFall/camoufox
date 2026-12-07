@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""trim.py 裁剪 Camoufox 发行包（zip 或已解压目录）并重打包为 .tar.zst。
+
+支持 Windows、Linux、macOS 五个平台产物，保留 Firefox 启动与 WebDriver BiDi 所需桩文件，
+将双 omni.ja（含 Mozilla 优化布局）以未压缩 ZIP_STORED 重打包后交由外层 zstd -19 跨文件压缩。
+
+用法：
+  python3 trim.py <input.zip|input_dir> <output.tar.zst> [--keep-dxcompiler] [--level 19] [--report stats.json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import pathlib
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+import zlib
+
+# 与 AIStudio2API 内置 7 种界面语言对齐（网页语言由 Accept-Language / navigator.languages 决定）
+KEEP_LOCALES = frozenset({"en-US", "zh-CN", "zh-TW", "ja", "ko", "fr", "de"})
+
+# 所有平台根目录（或 macOS Contents/MacOS、Contents/Resources）下可安全移除的非核心文件
+DROP_BASENAMES_COMMON = frozenset({
+    # 本地 ML 推理（browser.ml / translations），xul 不硬链接
+    "onnxruntime.dll",
+    "mozinference.dll",
+    "libonnxruntime.so",
+    "libmozinference.so",
+    "libonnxruntime.dylib",
+    "libmozinference.dylib",
+    # WebExtension Native Messaging 代理与遥测发送器
+    "nmhproxy.exe",
+    "nmhproxy",
+    "pingsender.exe",
+    "pingsender",
+    # 更新器与崩溃上报（上游若重新带入一并剔除）
+    "updater.exe",
+    "updater",
+    "crashreporter.exe",
+    "crashreporter",
+    "minidump-analyzer.exe",
+    "minidump-analyzer",
+    "default-browser-agent.exe",
+    "maintenanceservice.exe",
+    "maintenanceservice_installer.exe",
+    # Windows 通知与独立隐私浏览入口
+    "notification-helper.exe",
+    "notificationserver.dll",
+    "private_browsing.exe",
+    "private_browsing.VisualElementsManifest.xml",
+    # WinAppSDK 运行时（xul / camoufox.exe 不静态导入，无头与登录窗口实机验证可去）
+    "CoreMessagingXP.dll",
+    "marshal.dll",
+})
+
+DROP_REL_EXACT = frozenset({
+    "browser/components/shell/assets/kit.gif",
+    "browser/confused_fox.pdf",
+    "browser/blank.pdf",
+})
+
+DROP_REL_PREFIXES = (
+    "addons/UBO/",
+    "desktop-launcher/",
+)
+
+
+def strip_bundle_prefix(rel: str) -> str:
+    """去掉 macOS .app 内层前缀，得到与 Windows/Linux 统一的相对路径。"""
+    for prefix in ("Camoufox.app/Contents/Resources/", "Camoufox.app/Contents/MacOS/"):
+        if rel.startswith(prefix):
+            return rel[len(prefix):]
+    return rel
+
+
+def should_drop_package_entry(rel: str, keep_dxcompiler: bool = False) -> bool:
+    rel = rel.replace("\\", "/").lstrip("./")
+    if not rel:
+        return False
+    inner = strip_bundle_prefix(rel)
+    if inner in ("addons/UBO", "desktop-launcher"):
+        return True
+    for pfx in DROP_REL_PREFIXES:
+        if inner.startswith(pfx):
+            return True
+    if inner in DROP_REL_EXACT:
+        return True
+    base = inner.rsplit("/", 1)[-1]
+    if base in DROP_BASENAMES_COMMON:
+        return True
+    if base.startswith("Microsoft.") and base.endswith(".dll"):
+        return True
+    if not keep_dxcompiler and base == "dxcompiler.dll":
+        return True
+    return False
+
+
+def is_omni_ja(rel: str) -> bool:
+    inner = strip_bundle_prefix(rel.replace("\\", "/").lstrip("./"))
+    return inner in ("omni.ja", "browser/omni.ja")
+
+
+def should_drop_omni_entry(name: str) -> bool:
+    """裁剪 omni.ja / browser/omni.ja 条目，保留启动桩以防 BrowserGlue / browser.js 抛错。"""
+    parts = name.split("/")
+    if name.startswith("localization/") and len(parts) > 1 and parts[1] not in KEEP_LOCALES:
+        return True
+    if name.startswith("chrome/") and len(parts) > 2 and parts[2] == "locale" and parts[1] not in KEEP_LOCALES:
+        return True
+    if name.startswith("hyphenation/"):
+        return True
+    if name.startswith("modules/translations/") and not name.endswith(".sys.mjs"):
+        return True
+    if name.startswith("chrome/toolkit/content/global/translations/") and not name.endswith(".sys.mjs"):
+        return True
+    if name.startswith("chrome/devtools/"):
+        # 保留 shared/、启动桩（jsonview/Sniffer、jsonl-mime-types、performance-new menu-button）与 manifest
+        if name.startswith("chrome/devtools/modules/devtools/shared/"):
+            return False
+        if name.startswith("chrome/devtools/modules/devtools/client/performance-new/shared/"):
+            return False
+        if name in (
+            "chrome/devtools/modules/devtools/client/jsonview/Sniffer.sys.mjs",
+            "chrome/devtools/modules/devtools/client/shared/jsonl-mime-types.mjs",
+            "chrome/devtools/modules/devtools/client/shared/key-shortcuts.js",
+            "chrome/devtools/modules/devtools/client/performance-new/popup/menu-button.sys.mjs",
+            "chrome/devtools/modules/devtools/client/framework/browser-toolbox/Launcher.sys.mjs",
+        ):
+            return False
+        if name.endswith(".manifest"):
+            return False
+        return True
+    if name.startswith("chrome/pdfjs/"):
+        # 保留 PdfJs*.sys.mjs 等启动桩，仅删 build/ 与 web/ 渲染器资源
+        if "/build/" in name or "/web/" in name:
+            return True
+    if name in (
+        "defaults/settings/main/ai-window-prompts.json",
+        "defaults/settings/main/translations-models.json",
+        "defaults/settings/blocklists/addons-bloomfilters.json",
+    ) or name.startswith("defaults/settings/blocklists/addons-bloomfilters/"):
+        return True
+    return False
+
+
+def iter_omni_entries(data: bytes):
+    """解析标准 ZIP 以及 Mozilla 优化布局（中央目录位于文件开头）的 omni.ja。"""
+    eocd = data.rfind(b"PK\x05\x06")
+    if eocd < 0:
+        raise ValueError("omni.ja 缺少 EOCD")
+    total_entries, cd_size, cd_off = struct.unpack_from("<HII", data, eocd + 10)
+    if data[cd_off:cd_off + 4] != b"PK\x01\x02":
+        alt = data.find(b"PK\x01\x02")
+        if alt < 0:
+            raise ValueError(f"omni.ja 缺少中央目录（eocd cd_off={cd_off}）")
+        cd_off = alt
+    p = cd_off
+    end = cd_off + cd_size
+    count = 0
+    while p < end and data[p:p + 4] == b"PK\x01\x02":
+        (
+            _cver, _vext, _flag, comp, _mt, _md, crc, csize, usize,
+            nlen, elen, clen, _disk, _iattr, _eattr, loff,
+        ) = struct.unpack_from("<HHHHHHIIIHHHHHII", data, p + 4)
+        fn = data[p + 46:p + 46 + nlen].decode("utf-8")
+        p += 46 + nlen + elen + clen
+        if data[loff:loff + 4] != b"PK\x03\x04":
+            raise ValueError(f"omni.ja 条目 {fn} 本地头无效（offset={loff}）")
+        lnlen, lelen = struct.unpack_from("<HH", data, loff + 26)
+        data_start = loff + 30 + lnlen + lelen
+        payload = data[data_start:data_start + csize]
+        yield fn, comp, crc, usize, payload
+        count += 1
+    if total_entries != 0xFFFF and count != total_entries:
+        raise ValueError(f"omni.ja 条目数不匹配: parsed={count} eocd={total_entries}")
+
+
+def repack_omni_ja(data: bytes) -> tuple[bytes, dict]:
+    """裁剪 omni.ja 并以未压缩 ZIP_STORED 重打包，交外层 zstd 跨文件压缩。"""
+    out = io.BytesIO()
+    kept = dropped = raw_kept = raw_dropped = 0
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as zout:
+        for fn, comp, crc, usize, payload in iter_omni_entries(data):
+            if should_drop_omni_entry(fn):
+                dropped += 1
+                raw_dropped += usize
+                continue
+            if comp == 0:
+                raw = payload
+            elif comp == 8:
+                raw = zlib.decompress(payload, -15)
+            else:
+                raise ValueError(f"omni.ja 条目 {fn} 使用不支持的压缩方法 {comp}")
+            if len(raw) != usize or (zlib.crc32(raw) & 0xFFFFFFFF) != crc:
+                raise ValueError(f"omni.ja 条目 {fn} 校验失败")
+            zi = zipfile.ZipInfo(fn, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_STORED
+            zout.writestr(zi, raw)
+            kept += 1
+            raw_kept += len(raw)
+    result = out.getvalue()
+    stats = {
+        "old_bytes": len(data),
+        "new_bytes": len(result),
+        "kept": kept,
+        "dropped": dropped,
+        "raw_kept": raw_kept,
+        "raw_dropped": raw_dropped,
+    }
+    return result, stats
+
+
+def find_zstd() -> str:
+    exe = shutil.which("zstd")
+    if not exe:
+        raise RuntimeError("未找到 zstd 可执行文件，请先安装 zstd")
+    return exe
+
+
+def write_tar_entry_bytes(tf: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
+    ti = tarfile.TarInfo(name=name)
+    ti.size = len(data)
+    ti.mode = mode
+    ti.mtime = 1767225600  # 2026-01-01T00:00:00Z
+    ti.uname = ""
+    ti.gname = ""
+    tf.addfile(ti, io.BytesIO(data))
+
+
+def normalize_mode(mode: int, is_dir: bool) -> int:
+    perm = stat.S_IMODE(mode)
+    if perm == 0:
+        return 0o755 if is_dir else 0o644
+    if is_dir:
+        return perm | 0o755
+    return perm | 0o644 if (perm & 0o111) == 0 else perm | 0o755
+
+
+def trim_archive(
+    src: pathlib.Path,
+    dst: pathlib.Path,
+    keep_dxcompiler: bool,
+    level: int,
+    long_log: int,
+    extra_drops: frozenset[str] = frozenset(),
+) -> dict:
+    started = time.monotonic()
+    zstd_exe = find_zstd()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.with_suffix(dst.suffix + ".tmp")
+
+    zstd_cmd = [zstd_exe, f"-{level}", "-T0", "-f", "-o", str(tmp_dst)]
+    if level >= 20:
+        zstd_cmd.insert(1, "--ultra")
+    if long_log > 0:
+        zstd_cmd.insert(1, f"--long={long_log}")
+
+    before_archive_bytes = src.stat().st_size if src.is_file() else 0
+    before_raw_bytes = 0
+    after_raw_bytes = 0
+    kept_files = 0
+    dropped_files = 0
+    dropped_bytes = 0
+    omni_stats: dict[str, dict] = {}
+    app_ini_versions: list[str] = []
+
+    proc = subprocess.Popen(zstd_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+            if src.is_file():
+                with zipfile.ZipFile(src, "r") as zin:
+                    for info in zin.infolist():
+                        name = info.filename.replace("\\", "/")
+                        if not name or name.startswith("/") or ".." in name.split("/"):
+                            raise ValueError(f"无效 zip 路径: {info.filename}")
+                        is_dir = info.is_dir() or name.endswith("/")
+                        ext_mode = info.external_attr >> 16
+                        is_symlink = info.create_system == 3 and stat.S_ISLNK(ext_mode)
+                        if not is_dir:
+                            before_raw_bytes += info.file_size
+                        norm_name = name.rstrip("/")
+                        if norm_name in extra_drops or name in extra_drops or should_drop_package_entry(norm_name, keep_dxcompiler):
+                            if not is_dir:
+                                dropped_files += 1
+                                dropped_bytes += info.file_size
+                            continue
+                        if is_dir:
+                            ti = tarfile.TarInfo(name=name.rstrip("/"))
+                            ti.type = tarfile.DIRTYPE
+                            ti.mode = normalize_mode(ext_mode if info.create_system == 3 else 0, True)
+                            ti.mtime = 1767225600
+                            tf.addfile(ti)
+                            continue
+                        raw = zin.read(info.filename)
+                        if is_symlink:
+                            ti = tarfile.TarInfo(name=name)
+                            ti.type = tarfile.SYMTYPE
+                            ti.linkname = raw.decode("utf-8")
+                            ti.mode = 0o777
+                            ti.mtime = 1767225600
+                            tf.addfile(ti)
+                            kept_files += 1
+                            continue
+                        if is_omni_ja(name):
+                            raw, st = repack_omni_ja(raw)
+                            omni_stats[name] = st
+                        if name in ("application.ini", "Camoufox.app/Contents/Resources/application.ini"):
+                            for line in raw.decode("utf-8", "replace").splitlines():
+                                if line.startswith("Version="):
+                                    app_ini_versions.append(line.split("=", 1)[1].strip())
+                        mode = normalize_mode(ext_mode if info.create_system == 3 else 0, False)
+                        write_tar_entry_bytes(tf, name, raw, mode)
+                        kept_files += 1
+                        after_raw_bytes += len(raw)
+            elif src.is_dir():
+                for root, dirs, files in os.walk(src):
+                    dirs.sort()
+                    files.sort()
+                    rel_root = os.path.relpath(root, src).replace("\\", "/")
+                    if rel_root != ".":
+                        if should_drop_package_entry(rel_root, keep_dxcompiler):
+                            for fn in files:
+                                fp = os.path.join(root, fn)
+                                sz = os.path.getsize(fp)
+                                before_raw_bytes += sz
+                                dropped_files += 1
+                                dropped_bytes += sz
+                            continue
+                        ti = tarfile.TarInfo(name=rel_root)
+                        ti.type = tarfile.DIRTYPE
+                        ti.mode = normalize_mode(os.stat(root).st_mode, True)
+                        ti.mtime = 1767225600
+                        tf.addfile(ti)
+                    for fn in files:
+                        fp = os.path.join(root, fn)
+                        rel = fn if rel_root == "." else f"{rel_root}/{fn}"
+                        lst = os.lstat(fp)
+                        if stat.S_ISLNK(lst.st_mode):
+                            if should_drop_package_entry(rel, keep_dxcompiler):
+                                dropped_files += 1
+                                continue
+                            ti = tarfile.TarInfo(name=rel)
+                            ti.type = tarfile.SYMTYPE
+                            ti.linkname = os.readlink(fp)
+                            ti.mode = 0o777
+                            ti.mtime = 1767225600
+                            tf.addfile(ti)
+                            kept_files += 1
+                            continue
+                        before_raw_bytes += lst.st_size
+                        if should_drop_package_entry(rel, keep_dxcompiler):
+                            dropped_files += 1
+                            dropped_bytes += lst.st_size
+                            continue
+                        raw = pathlib.Path(fp).read_bytes()
+                        if is_omni_ja(rel):
+                            raw, st = repack_omni_ja(raw)
+                            omni_stats[rel] = st
+                        if rel in ("application.ini", "Camoufox.app/Contents/Resources/application.ini"):
+                            for line in raw.decode("utf-8", "replace").splitlines():
+                                if line.startswith("Version="):
+                                    app_ini_versions.append(line.split("=", 1)[1].strip())
+                        mode = normalize_mode(lst.st_mode, False)
+                        write_tar_entry_bytes(tf, rel, raw, mode)
+                        kept_files += 1
+                        after_raw_bytes += len(raw)
+            else:
+                raise FileNotFoundError(f"输入路径不存在: {src}")
+    finally:
+        proc.stdin.close()
+    stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+    rc = proc.wait()
+    if rc != 0:
+        tmp_dst.unlink(missing_ok=True)
+        raise RuntimeError(f"zstd 失败 (exit={rc}): {stderr.strip()}")
+    if not app_ini_versions:
+        tmp_dst.unlink(missing_ok=True)
+        raise RuntimeError(f"{src}: 裁剪产物缺少 application.ini Version")
+    if len(omni_stats) != 2:
+        tmp_dst.unlink(missing_ok=True)
+        raise RuntimeError(f"{src}: 期望重打包 2 个 omni.ja，实际 {sorted(omni_stats)}")
+
+    # 校验 zstd 帧完整性
+    subprocess.run([zstd_exe, "-tq", str(tmp_dst)], check=True)
+    os.replace(tmp_dst, dst)
+    after_archive_bytes = dst.stat().st_size
+    elapsed = round(time.monotonic() - started, 2)
+    return {
+        "input": str(src),
+        "output": str(dst),
+        "version": app_ini_versions[0],
+        "keep_dxcompiler": keep_dxcompiler,
+        "zstd_level": level,
+        "zstd_long": long_log,
+        "before_archive_bytes": before_archive_bytes,
+        "after_archive_bytes": after_archive_bytes,
+        "before_raw_bytes": before_raw_bytes,
+        "after_raw_bytes": after_raw_bytes,
+        "raw_saved_bytes": before_raw_bytes - after_raw_bytes,
+        "raw_saved_pct": round((before_raw_bytes - after_raw_bytes) / before_raw_bytes * 100, 2) if before_raw_bytes else 0.0,
+        "archive_saved_bytes": (before_archive_bytes - after_archive_bytes) if before_archive_bytes else 0,
+        "archive_saved_pct": round((before_archive_bytes - after_archive_bytes) / before_archive_bytes * 100, 2) if before_archive_bytes else 0.0,
+        "kept_files": kept_files,
+        "dropped_files": dropped_files,
+        "dropped_top_bytes": dropped_bytes,
+        "omni": omni_stats,
+        "elapsed_sec": elapsed,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="裁剪 Camoufox 发行包并输出 .tar.zst")
+    parser.add_argument("input", type=pathlib.Path, help="输入 .zip 或已解压目录")
+    parser.add_argument("output", type=pathlib.Path, help="输出 .tar.zst 路径")
+    parser.add_argument("--keep-dxcompiler", action="store_true", help="保留 Windows dxcompiler.dll")
+    parser.add_argument("--level", type=int, default=19, help="zstd 压缩级别（默认 19）")
+    parser.add_argument("--long", type=int, default=0, dest="long_log", help="zstd --long 窗口对数（0 为禁用）")
+    parser.add_argument("--drop-list", type=pathlib.Path, default=None, help="附加要排除的 zip 条目路径列表（每行一个）")
+    parser.add_argument("--report", type=pathlib.Path, default=None, help="将统计结果写入 JSON 文件")
+    args = parser.parse_args()
+
+    extra_drops: frozenset[str] = frozenset()
+    if args.drop_list:
+        lines = [line.strip().replace("\\", "/") for line in args.drop_list.read_text(encoding="utf-8").splitlines()]
+        extra_drops = frozenset(line for line in lines if line)
+
+    stats = trim_archive(args.input, args.output, args.keep_dxcompiler, args.level, args.long_log, extra_drops)
+    print(json.dumps(stats, ensure_ascii=False, indent=2), flush=True)
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
