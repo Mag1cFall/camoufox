@@ -1,0 +1,291 @@
+name: trim-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  font-meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: daijro/camoufox
+      BASE_TAG: v159.0-beta.43
+      BASE_VERSION: 159.0-beta.43
+      TAG: v159.0-beta.43-stealth.1
+      NOTES: '基于 Camoufox v159.0-beta.43 的自建裁剪发行包（.tar.zst）：移除 zzz-page-clock-offset.patch；合入 zzz-bidi-debugger-stealth.patch（remote/shared/Realm.sys.mjs 设 invisibleToContent=true 并关闭页面主世界异步栈与无限栈捕获）；确认无 distribution/policies.json；Linux 与 macOS 保留 Windows 指纹字体分组（readBy.win），Windows 使用系统字体；经 browser/trim.py 移除 addons/UBO、本地 ML 推理库、Windows dxcompiler/WinAppSDK 等非核心文件并裁剪双 omni.ja（保留启动桩，ZIP_STORED 重打包后 zstd -19 压缩）。'
+      STAGE: ${{ inputs.stage }}
+    steps:
+      - name: 初始化临时 Release 并计算 readBy.win 字体哈希表
+        run: |
+          if gh release view "$TAG" -R "${{ github.repository }}" > /dev/null 2>&1; then
+            gh release delete "$TAG" -R "${{ github.repository }}" --yes
+          fi
+          gh release create "$TAG" -R "${{ github.repository }}" --verify-tag --prerelease --title "$TAG" --notes "$NOTES"
+          if [ -n "$STAGE" ]; then
+            exit 0
+          fi
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, zipfile
+
+          upstream = os.environ["UPSTREAM"]
+          base_tag = os.environ["BASE_TAG"]
+          base_version = os.environ["BASE_VERSION"]
+          lin64 = f"camoufox-{base_version}-lin.x86_64.zip"
+          url = f"https://github.com/{upstream}/releases/download/{base_tag}/{lin64}"
+          subprocess.run(["curl", "-fsSL", "-o", lin64, url], check=True)
+          win_hashes, drop_hashes = set(), set()
+          with zipfile.ZipFile(lin64) as z:
+              groups_info = json.loads(z.read("fonts/groups.json"))
+              win_groups = sorted(groups_info["readBy"]["win"])
+              all_groups = {
+                  n.split("/")[1]
+                  for n in z.namelist()
+                  if n.startswith("fonts/") and len(n.split("/")) >= 3 and n.split("/")[1]
+              }
+              drop_groups = sorted(all_groups - set(win_groups))
+              builtin_names = sorted(
+                  n.split("/")[1]
+                  for n in z.namelist()
+                  if n.startswith("fonts/") and len(n.split("/")) == 2 and n.split("/")[1] not in ("", "groups.json")
+              )
+              assert win_groups and drop_groups, f"unexpected groups: win={win_groups} all={all_groups}"
+              assert "TwemojiMozilla.ttf" in builtin_names, f"missing TwemojiMozilla.ttf in {builtin_names}"
+              win_set, drop_set = set(win_groups), set(drop_groups)
+              for info in z.infolist():
+                  name = info.filename
+                  if not name.startswith("fonts/") or info.is_dir():
+                      continue
+                  parts = name.split("/")
+                  if len(parts) < 3:
+                      continue
+                  if parts[1] in drop_set:
+                      drop_hashes.add(hashlib.sha256(z.read(name)).hexdigest())
+                  elif parts[1] in win_set:
+                      win_hashes.add(hashlib.sha256(z.read(name)).hexdigest())
+          meta = {
+              "win_groups": win_groups,
+              "drop_groups": drop_groups,
+              "builtin_names": builtin_names,
+              "win_hashes": sorted(win_hashes),
+              "drop_hashes": sorted(drop_hashes),
+              "drop_only": sorted(drop_hashes - win_hashes),
+          }
+          with open("font-meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f)
+          print(f"win_groups={win_groups} drop_groups={drop_groups} builtin={builtin_names} win_h={len(win_hashes)} drop_h={len(drop_hashes)} drop_only={len(meta['drop_only'])}", flush=True)
+          PY
+          gh release upload "$TAG" -R "${{ github.repository }}" font-meta.json --clobber
+
+  trim:
+    needs: [font-meta]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        target:
+          - win.x86_64
+          - lin.x86_64
+          - lin.arm64
+          - mac.x86_64
+          - mac.arm64
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: daijro/camoufox
+      BASE_TAG: v159.0-beta.43
+      BASE_VERSION: 159.0-beta.43
+      TAG: v159.0-beta.43-stealth.1
+      VERSION: 159.0-beta.43-stealth.1
+      LAB: Mag1cFall/ProtocolLab-public
+      TARGET: ${{ matrix.target }}
+      STAGE: ${{ inputs.stage }}
+    steps:
+      - name: 获取脚本并安装 zstd 与 zip
+        run: |
+          mkdir -p browser out
+          gh api "repos/${{ github.repository }}/contents/browser/trim.py?ref=${{ github.sha }}" -H "Accept: application/vnd.github.raw" > browser/trim.py
+          gh api "repos/${{ github.repository }}/contents/browser/patch_realm.py?ref=${{ github.sha }}" -H "Accept: application/vnd.github.raw" > browser/patch_realm.py
+          if [ -z "$STAGE" ]; then
+            gh release download "$TAG" -R "${{ github.repository }}" -p font-meta.json -D .
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd zip
+      - name: 下载、修补、裁剪、校验并上传 .tar.zst
+        run: |
+          src_zip="camoufox-$BASE_VERSION-$TARGET.zip"
+          zip_name="camoufox-$VERSION-$TARGET.zip"
+          zst_name="camoufox-$VERSION-$TARGET.tar.zst"
+          report_name="camoufox-$VERSION-$TARGET.trim.json"
+          if [ -n "$STAGE" ]; then
+            gh release download "$STAGE" -R "$LAB" -p "$zip_name" -D .
+            python3 browser/trim.py "$zip_name" "out/$zst_name" --level 19 --report "out/$report_name"
+          else
+            curl -fsSL -o "$zip_name" "https://github.com/$UPSTREAM/releases/download/$BASE_TAG/$src_zip"
+            python3 browser/patch_realm.py "$zip_name" "$TARGET" "$BASE_VERSION" "$VERSION"
+            python3 - "$zip_name" "$TARGET" <<'PY'
+          import hashlib, json, os, sys, zipfile
+
+          zip_path, target = sys.argv[1], sys.argv[2]
+          meta = json.load(open("font-meta.json", encoding="utf-8"))
+          drop_groups = set(meta["drop_groups"])
+          builtin_names = set(meta["builtin_names"])
+          win_hashes = set(meta["win_hashes"])
+          all_hashes = win_hashes | set(meta["drop_hashes"])
+          drop_only = set(meta["drop_only"])
+
+          to_drop = []
+          with zipfile.ZipFile(zip_path) as z:
+              if target.startswith("lin."):
+                  for name in z.namelist():
+                      if name.startswith("fonts/"):
+                          parts = name.split("/")
+                          if len(parts) >= 2 and parts[1] in drop_groups:
+                              to_drop.append(name)
+              elif target.startswith("win."):
+                  kept = []
+                  for info in z.infolist():
+                      if not info.filename.startswith("fonts/") or info.is_dir():
+                          continue
+                      if os.path.basename(info.filename) in builtin_names:
+                          kept.append(info.filename)
+                          continue
+                      digest = hashlib.sha256(z.read(info.filename)).hexdigest()
+                      if digest in all_hashes:
+                          to_drop.append(info.filename)
+                      else:
+                          kept.append(info.filename)
+                  assert kept == ["fonts/TwemojiMozilla.ttf"], f"unexpected win kept fonts: {kept}"
+                  print(f"{target}: kept fonts={kept} drop={len(to_drop)}", flush=True)
+              elif target.startswith("mac."):
+                  prefix = "Camoufox.app/Contents/Resources/fonts/"
+                  kept_win = 0
+                  kept_builtin = []
+                  for info in z.infolist():
+                      if not info.filename.startswith(prefix) or info.is_dir():
+                          continue
+                      if os.path.basename(info.filename) in builtin_names:
+                          kept_builtin.append(info.filename)
+                          continue
+                      digest = hashlib.sha256(z.read(info.filename)).hexdigest()
+                      if digest in drop_only:
+                          to_drop.append(info.filename)
+                      elif digest in win_hashes:
+                          kept_win += 1
+                      else:
+                          kept_builtin.append(info.filename)
+                  print(f"{target}: kept_win={kept_win} builtin={kept_builtin} drop={len(to_drop)}", flush=True)
+              else:
+                  raise ValueError(f"unknown target: {target}")
+          with open("drop-fonts.txt", "w", encoding="utf-8") as f:
+              for item in sorted(set(to_drop)):
+                  f.write(item + "\n")
+          print(f"{target}: drop-fonts entries={len(set(to_drop))}", flush=True)
+          PY
+            python3 browser/trim.py "$zip_name" "out/$zst_name" --level 19 --drop-list drop-fonts.txt --report "out/$report_name"
+          fi
+          rm -f "$zip_name"
+          python3 - "out/$zst_name" "$VERSION" "$TARGET" <<'PY'
+          import io, subprocess, sys, tarfile, zipfile
+
+          zst_path, version, target = sys.argv[1], sys.argv[2], sys.argv[3]
+          proc = subprocess.Popen(["zstd", "-dc", zst_path], stdout=subprocess.PIPE)
+          ini_name = "Camoufox.app/Contents/Resources/application.ini" if target.startswith("mac.") else "application.ini"
+          browser_omni = "Camoufox.app/Contents/Resources/browser/omni.ja" if target.startswith("mac.") else "browser/omni.ja"
+          root_omni = "Camoufox.app/Contents/Resources/omni.ja" if target.startswith("mac.") else "omni.ja"
+          found_ini = found_root_omni = found_browser_omni = False
+          count = 0
+          with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+              for m in tf:
+                  count += 1
+                  assert not m.name.startswith("/") and ".." not in m.name.split("/"), f"bad path: {m.name}"
+                  if not m.issym():
+                      need = 0o005 if m.isdir() else 0o004
+                      assert m.mode & need == need, f"unreadable {m.name} {oct(m.mode)}"
+                  assert "addons/UBO" not in m.name, f"leaked UBO: {m.name}"
+                  assert not m.name.lower().endswith("policies.json"), f"leaked policies: {m.name}"
+                  if m.name == ini_name:
+                      text = tf.extractfile(m).read().decode("utf-8")
+                      assert f"Version={version}" in text.splitlines(), f"unexpected ini:\n{text}"
+                      found_ini = True
+                  elif m.name == root_omni:
+                      with zipfile.ZipFile(io.BytesIO(tf.extractfile(m).read())) as z:
+                          names = set(z.namelist())
+                          assert "chrome/pdfjs/content/PdfJs.sys.mjs" in names, "missing PdfJs.sys.mjs"
+                          realm_src = z.read("chrome/remote/content/shared/Realm.sys.mjs").decode("utf-8")
+                          assert "dbg.invisibleToContent = true;" in realm_src, "missing invisibleToContent"
+                          assert "this.#isSandbox || this.#window.isChromeWindow" in realm_src, "missing stealth gate"
+                          assert all(i.compress_type == zipfile.ZIP_STORED for i in z.infolist()), "root omni not STORED"
+                          need_ja = "ja-JP-mac" if target.startswith("mac.") else "ja"
+                          keep_locs = {"en-US", "zh-CN", "zh-TW", need_ja, "ko", "fr", "de"}
+                          loc_dirs = {n.split("/")[1] for n in names if n.startswith("localization/") and len(n.split("/")) > 2}
+                          assert loc_dirs == keep_locs, f"unexpected root localization/ {sorted(loc_dirs)}"
+                          ml = {x.strip() for x in z.read("res/multilocale.txt").decode("utf-8").strip().split(",") if x.strip()}
+                          assert keep_locs <= ml and "es-ES" in ml, f"multilocale missing expected entries: count={len(ml)}"
+                          for line in z.read("chrome/chrome.manifest").decode("utf-8").splitlines():
+                              if line.startswith("locale "):
+                                  parts = line.split()
+                                  if parts[2] not in keep_locs:
+                                      assert parts[3].startswith("en-US/"), f"unaliased root locale line: {line}"
+                      found_root_omni = True
+                  elif m.name == browser_omni:
+                      with zipfile.ZipFile(io.BytesIO(tf.extractfile(m).read())) as z:
+                          names = set(z.namelist())
+                          for stub in (
+                              "chrome/devtools/modules/devtools/client/jsonview/Sniffer.sys.mjs",
+                              "chrome/devtools/modules/devtools/client/shared/jsonl-mime-types.mjs",
+                              "chrome/devtools/modules/devtools/client/performance-new/popup/menu-button.sys.mjs",
+                              "chrome/devtools/modules/devtools/client/performance-new/shared/typescript-lazy-load.sys.mjs",
+                              "chrome/browser/content/browser/translations/fullPageTranslationsPanel.js",
+                              "chrome/browser/skin/classic/browser/translations/panel.css",
+                          ):
+                              assert stub in names, f"missing stub {stub}"
+                          assert all(i.compress_type == zipfile.ZIP_STORED for i in z.infolist()), "browser omni not STORED"
+                          need_ja = "ja-JP-mac" if target.startswith("mac.") else "ja"
+                          keep_locs = {"en-US", "zh-CN", "zh-TW", need_ja, "ko", "fr", "de"}
+                          bloc_dirs = {n.split("/")[1] for n in names if n.startswith("localization/") and len(n.split("/")) > 2}
+                          assert bloc_dirs == keep_locs, f"unexpected browser localization/ {sorted(bloc_dirs)}"
+                          for line in z.read("chrome/chrome.manifest").decode("utf-8").splitlines():
+                              if line.startswith("locale "):
+                                  parts = line.split()
+                                  if parts[2] not in keep_locs:
+                                      assert parts[3].startswith(("en-US/", "browser/locale/en-US/")), f"unaliased browser locale line: {line}"
+                      found_browser_omni = True
+          rc = proc.wait()
+          assert rc == 0, f"zstd -dc exit {rc}"
+          assert found_ini and found_root_omni and found_browser_omni, f"missing core files: ini={found_ini} root={found_root_omni} browser={found_browser_omni}"
+          print(f"VERIFIED {zst_path}: entries={count}", flush=True)
+          PY
+          ls -lh out/
+          gh release upload "$TAG" -R "${{ github.repository }}" "out/$zst_name" "out/$report_name" --clobber
+
+  release:
+    needs: [trim]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v159.0-beta.43-stealth.1
+    steps:
+      - name: 汇总统计、清理临时附件并转正式 Release
+        run: |
+          mkdir -p reports
+          gh release download "$TAG" -R "${{ github.repository }}" -p "*.trim.json" -D reports
+          python3 - <<'PY'
+          import glob, json
+          for p in sorted(glob.glob("reports/*.trim.json")):
+              d = json.load(open(p, encoding="utf-8"))
+              print(f"{p}: before_zip={d['before_archive_bytes']} after_zst={d['after_archive_bytes']} before_raw={d['before_raw_bytes']} after_raw={d['after_raw_bytes']} kept={d['kept_files']} dropped={d['dropped_files']} elapsed={d['elapsed_sec']}s")
+          PY
+          gh release delete-asset "$TAG" font-meta.json -R "${{ github.repository }}" --yes || true
+          for p in reports/*.trim.json; do
+            gh release delete-asset "$TAG" "$(basename "$p")" -R "${{ github.repository }}" --yes || true
+          done
+          gh release edit "$TAG" -R "${{ github.repository }}" --prerelease=false --latest
+          gh release view "$TAG" -R "${{ github.repository }}" --json tagName,url,isPrerelease,assets --jq '{tagName,url,isPrerelease,assets:[.assets[]|{name,size}]}'
