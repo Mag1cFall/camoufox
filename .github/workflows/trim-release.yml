@@ -1,0 +1,334 @@
+name: trim-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  init:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v159.0-beta.44-stealth.1
+      NOTES: '基于 Camoufox v159.0-beta.44 的自建裁剪发行包（.tar.zst）：合入上游 PR #1135（document.lastModified 与 XSLT date:date-time() 跟随伪造时区）与 PR #1158（Locale::GetCamouLocale 线程安全、Accept-Language 脏标志、纯 HTTP Accept-Encoding 保留默认），保留 zzz-bidi-debugger-stealth.patch（BiDi 调试器隐身）；Linux 与 macOS 改为复用独立 Windows 字体分包 fonts-win-v1/camoufox-win-fonts-v1.tar.zst；经 browser/trim.py 裁剪非启动静态资源并保留 7 语种语言包、ETP 与证书数据（omni.ja 以 ZIP_STORED 置于 tar 头部交外层 zstd --ultra -22 --long=27 跨文件压缩，客户端流式解压并多核重压为 ZIP_DEFLATED）。'
+    steps:
+      - name: 初始化临时 Release
+        run: |
+          if gh release view "$TAG" -R "${{ github.repository }}" > /dev/null 2>&1; then
+            gh release delete "$TAG" -R "${{ github.repository }}" --yes
+          fi
+          gh release create "$TAG" -R "${{ github.repository }}" --verify-tag --prerelease --title "$TAG" --notes "$NOTES"
+
+  fonts-win:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: daijro/camoufox
+      BASE_TAG: v159.0-beta.44
+      FONTS_TAG: fonts-win-v1
+      FONTS_ASSET: camoufox-win-fonts-v1.tar.zst
+    steps:
+      - name: 构建或确认独立的 Windows 字体分包
+        run: |
+          if gh release view "$FONTS_TAG" -R "${{ github.repository }}" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$FONTS_ASSET"; then
+            echo "fonts asset already published: $FONTS_TAG/$FONTS_ASSET"
+            gh release view "$FONTS_TAG" -R "${{ github.repository }}" --json tagName,assets --jq '{tagName,assets:[.assets[]|{name,size}]}'
+            exit 0
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd xz-utils fontconfig
+          gh api "repos/$UPSTREAM/contents/browser/scripts/data/font-bundle.json?ref=$BASE_TAG" -H "Accept: application/vnd.github.raw" > font-bundle.json
+          gh api "repos/${{ github.repository }}/contents/browser/win-fonts-allowlist.json?ref=${{ github.sha }}" -H "Accept: application/vnd.github.raw" > win-fonts-allowlist.json
+          python3 - <<'PY'
+          import hashlib, io, json, os, pathlib, stat, subprocess, tarfile, tempfile
+
+          spec = json.load(open("font-bundle.json", encoding="utf-8"))
+          allow_lower = {name.lower() for name in json.load(open("win-fonts-allowlist.json", encoding="utf-8"))}
+          assert allow_lower, "empty win-fonts-allowlist.json"
+          url = spec["url"]
+          expected_sha = spec["sha256"]
+          archive = spec["asset"]
+          subprocess.run(["curl", "-fsSL", "-o", archive, url], check=True)
+          h = hashlib.sha256()
+          with open(archive, "rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  h.update(chunk)
+          assert h.hexdigest() == expected_sha, f"font bundle sha mismatch: {h.hexdigest()} != {expected_sha}"
+
+          with tempfile.TemporaryDirectory() as td:
+              subprocess.run(["tar", "-xJf", archive, "-C", td], check=True)
+              root = pathlib.Path(td)
+              if (root / "fonts" / "groups.json").is_file():
+                  root = root / "fonts"
+              groups_file = root / "groups.json"
+              groups_info = json.loads(groups_file.read_text(encoding="utf-8"))
+              win_groups = sorted(groups_info["readBy"]["win"])
+              assert win_groups, f"empty readBy.win in {groups_info}"
+
+              all_files = []
+              for g in win_groups:
+                  gdir = root / g
+                  assert gdir.is_dir(), f"missing font group dir {g}"
+                  for fp in sorted(gdir.iterdir()):
+                      if fp.is_file():
+                          all_files.append((g, fp))
+
+              file_families = {}
+              for i in range(0, len(all_files), 200):
+                  chunk = [str(fp) for _, fp in all_files[i:i + 200]]
+                  res = subprocess.run(
+                      ["fc-scan", "--format", "%{file}\t%{family}\n", *chunk],
+                      capture_output=True, text=True, check=True,
+                  )
+                  for line in res.stdout.splitlines():
+                      if "\t" not in line:
+                          continue
+                      p_str, fams = line.split("\t", 1)
+                      s = file_families.setdefault(p_str, set())
+                      for fam in fams.split(","):
+                          if fam.strip():
+                              s.add(fam.strip())
+
+              def ascii_name(name: str) -> str:
+                  if name.isascii():
+                      return name
+                  stem, ext = os.path.splitext(name)
+                  kept = "".join(c for c in stem if c.isascii() and (c.isalnum() or c in "_-")).rstrip("_-")
+                  digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+                  return f"{kept}_u{digest}{ext}"
+
+              out_asset = os.environ["FONTS_ASSET"]
+              seen_flat_lower = {}
+              file_count = 0
+              dropped_count = 0
+              raw_bytes = 0
+              full_raw_bytes = 0
+              full_fams = set()
+              kept_fams = set()
+              kept_by_group = {g: [] for g in win_groups}
+              for g, fp in all_files:
+                  full_raw_bytes += fp.stat().st_size
+                  fams = file_families.get(str(fp), set())
+                  full_fams.update(fams)
+                  if any(f.lower() in allow_lower for f in fams):
+                      kept_by_group[g].append(fp)
+                      kept_fams.update(fams)
+                  else:
+                      dropped_count += 1
+              missing_needed = sorted({f for f in full_fams if f.lower() in allow_lower} - kept_fams)
+              assert not missing_needed, f"missing needed font families after prune: {missing_needed}"
+              for g in win_groups:
+                  assert kept_by_group[g], f"empty pruned font group: {g}"
+
+              proc = subprocess.Popen(
+                  ["zstd", "--ultra", "-22", "--long=27", "-T0", "-f", "-o", out_asset],
+                  stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+              )
+              with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                  gdata = groups_file.read_bytes()
+                  ti = tarfile.TarInfo(name="groups.json")
+                  ti.size = len(gdata)
+                  ti.mode = 0o644
+                  ti.mtime = 1767225600
+                  tf.addfile(ti, io.BytesIO(gdata))
+                  raw_bytes += len(gdata)
+                  for g in win_groups:
+                      dti = tarfile.TarInfo(name=g)
+                      dti.type = tarfile.DIRTYPE
+                      dti.mode = 0o755
+                      dti.mtime = 1767225600
+                      tf.addfile(dti)
+                      for fp in kept_by_group[g]:
+                          aname = ascii_name(fp.name)
+                          low = aname.lower()
+                          assert low not in seen_flat_lower, f"duplicate macOS flat font name: {g}/{aname} vs {seen_flat_lower[low]}"
+                          seen_flat_lower[low] = f"{g}/{aname}"
+                          data = fp.read_bytes()
+                          fti = tarfile.TarInfo(name=f"{g}/{aname}")
+                          fti.size = len(data)
+                          fti.mode = 0o644
+                          fti.mtime = 1767225600
+                          tf.addfile(fti, io.BytesIO(data))
+                          file_count += 1
+                          raw_bytes += len(data)
+              proc.stdin.close()
+              err = proc.stderr.read().decode("utf-8", "replace")
+              rc = proc.wait()
+              assert rc == 0, f"zstd failed: {err}"
+              subprocess.run(["zstd", "-tq", out_asset], check=True)
+              out_sha = hashlib.sha256(pathlib.Path(out_asset).read_bytes()).hexdigest()
+              out_size = pathlib.Path(out_asset).stat().st_size
+              print(f"FONTS_WIN groups={win_groups} kept={file_count} dropped={dropped_count} full_raw={full_raw_bytes} raw={raw_bytes} zst={out_size} sha256={out_sha}", flush=True)
+          PY
+          if gh release view "$FONTS_TAG" -R "${{ github.repository }}" > /dev/null 2>&1; then
+            gh release upload "$FONTS_TAG" -R "${{ github.repository }}" "$FONTS_ASSET" --clobber
+          else
+            gh release create "$FONTS_TAG" -R "${{ github.repository }}" --verify-tag --latest=false --title "$FONTS_TAG" --notes "Linux 与 macOS 复用的 Camoufox Windows 指纹字体分组（readBy.win，源自上游 font-bundle-v1）" "$FONTS_ASSET"
+          fi
+
+  trim:
+    needs: [init]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        target:
+          - win.x86_64
+          - lin.x86_64
+          - lin.arm64
+          - mac.x86_64
+          - mac.arm64
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v159.0-beta.44-stealth.1
+      VERSION: 159.0-beta.44-stealth.1
+      LAB: Mag1cFall/ProtocolLab-public
+      TARGET: ${{ matrix.target }}
+      STAGE: ${{ inputs.stage }}
+    steps:
+      - name: 获取脚本并安装 zstd
+        run: |
+          mkdir -p browser out
+          gh api "repos/${{ github.repository }}/contents/browser/trim.py?ref=${{ github.sha }}" -H "Accept: application/vnd.github.raw" > browser/trim.py
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+      - name: 下载、裁剪、校验并上传 .tar.zst
+        run: |
+          zip_name="camoufox-$VERSION-$TARGET.zip"
+          zst_name="camoufox-$VERSION-$TARGET.tar.zst"
+          report_name="camoufox-$VERSION-$TARGET.trim.json"
+          gh release download "$STAGE" -R "$LAB" -p "$zip_name" -D .
+          python3 browser/trim.py "$zip_name" "out/$zst_name" --level 22 --long 27 --report "out/$report_name"
+          rm -f "$zip_name"
+          python3 - "out/$zst_name" "out/$report_name" "$VERSION" "$TARGET" <<'PY'
+          import hashlib, io, json, pathlib, subprocess, sys, tarfile, zipfile
+
+          zst_path, report_path, version, target = sys.argv[1:5]
+          sha256 = hashlib.sha256(pathlib.Path(zst_path).read_bytes()).hexdigest()
+          report = json.loads(pathlib.Path(report_path).read_text(encoding="utf-8"))
+          report["sha256"] = sha256
+          pathlib.Path(report_path).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+          proc = subprocess.Popen(["zstd", "-dc", zst_path], stdout=subprocess.PIPE)
+          prefix = "Camoufox.app/Contents/Resources/" if target.startswith("mac.") else ""
+          ini_name = prefix + "application.ini"
+          browser_omni = prefix + "browser/omni.ja"
+          root_omni = prefix + "omni.ja"
+          twemoji_name = prefix + "fonts/TwemojiMozilla.ttf"
+          found_ini = found_root_omni = found_browser_omni = found_twemoji = False
+          found_fontconfig = False
+          extra_fonts = []
+          count = 0
+          with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+              for m in tf:
+                  count += 1
+                  assert not m.name.startswith("/") and ".." not in m.name.split("/"), f"bad path: {m.name}"
+                  if not m.issym():
+                      need = 0o005 if m.isdir() else 0o004
+                      assert m.mode & need == need, f"unreadable {m.name} {oct(m.mode)}"
+                  assert "addons/UBO" not in m.name, f"leaked UBO: {m.name}"
+                  assert not m.name.lower().endswith("policies.json"), f"leaked policies: {m.name}"
+                  if m.name == twemoji_name:
+                      found_twemoji = True
+                  elif m.name == "fontconfig/windows/fonts.conf":
+                      found_fontconfig = True
+                  elif m.name.startswith(prefix + "fonts/") and not m.isdir():
+                      rel_f = m.name[len(prefix + "fonts/"):]
+                      if rel_f not in ("TwemojiMozilla.ttf", "groups.json"):
+                          extra_fonts.append(m.name)
+                  if m.name == ini_name:
+                      text = tf.extractfile(m).read().decode("utf-8")
+                      assert f"Version={version}" in text.splitlines(), f"unexpected ini:\n{text}"
+                      found_ini = True
+                  elif m.name == root_omni:
+                      with zipfile.ZipFile(io.BytesIO(tf.extractfile(m).read())) as z:
+                          names = set(z.namelist())
+                          assert "chrome/pdfjs/content/PdfJs.sys.mjs" in names, "missing PdfJs.sys.mjs"
+                          realm_src = z.read("chrome/remote/content/shared/Realm.sys.mjs").decode("utf-8")
+                          assert "dbg.invisibleToContent = true;" in realm_src, "missing invisibleToContent"
+                          assert "this.#isSandbox || this.#window.isChromeWindow" in realm_src, "missing stealth gate"
+                          assert all(i.compress_type == zipfile.ZIP_STORED for i in z.infolist()), "root omni not STORED"
+                          need_ja = "ja-JP-mac" if target.startswith("mac.") else "ja"
+                          keep_locs = {"en-US", "zh-CN", "zh-TW", need_ja, "ko", "fr", "de"}
+                          loc_dirs = {n.split("/")[1] for n in names if n.startswith("localization/") and len(n.split("/")) > 2}
+                          assert loc_dirs == keep_locs, f"unexpected root localization/ {sorted(loc_dirs)}"
+                          ml = {x.strip() for x in z.read("res/multilocale.txt").decode("utf-8").strip().split(",") if x.strip()}
+                          assert keep_locs <= ml and "es-ES" in ml, f"multilocale missing expected entries: count={len(ml)}"
+                          for line in z.read("chrome/chrome.manifest").decode("utf-8").splitlines():
+                              if line.startswith("locale "):
+                                  parts = line.split()
+                                  if parts[2] not in keep_locs:
+                                      assert parts[3].startswith("en-US/"), f"unaliased root locale line: {line}"
+                      found_root_omni = True
+                  elif m.name == browser_omni:
+                      with zipfile.ZipFile(io.BytesIO(tf.extractfile(m).read())) as z:
+                          names = set(z.namelist())
+                          for stub in (
+                              "chrome/devtools/modules/devtools/client/jsonview/Sniffer.sys.mjs",
+                              "chrome/devtools/modules/devtools/client/shared/jsonl-mime-types.mjs",
+                              "chrome/devtools/modules/devtools/client/performance-new/popup/menu-button.sys.mjs",
+                              "chrome/devtools/modules/devtools/client/performance-new/shared/typescript-lazy-load.sys.mjs",
+                              "chrome/devtools/modules/devtools/shared/network-observer/NetworkUtils.sys.mjs",
+                              "chrome/browser/builtin-addons/newtab/lib/ActivityStream.sys.mjs",
+                              "chrome/browser/content/browser/translations/fullPageTranslationsPanel.js",
+                              "chrome/browser/skin/classic/browser/translations/panel.css",
+                              "defaults/settings/security-state/intermediates.json",
+                          ):
+                              assert stub in names, f"missing stub {stub}"
+                          assert any(n.startswith("defaults/settings/main/tracking-protection-lists/") for n in names), "missing ETP lists"
+                          assert all(i.compress_type == zipfile.ZIP_STORED for i in z.infolist()), "browser omni not STORED"
+                          need_ja = "ja-JP-mac" if target.startswith("mac.") else "ja"
+                          keep_locs = {"en-US", "zh-CN", "zh-TW", need_ja, "ko", "fr", "de"}
+                          bloc_dirs = {n.split("/")[1] for n in names if n.startswith("localization/") and len(n.split("/")) > 2}
+                          assert bloc_dirs == keep_locs, f"unexpected browser localization/ {sorted(bloc_dirs)}"
+                          for line in z.read("chrome/chrome.manifest").decode("utf-8").splitlines():
+                              if line.startswith("locale "):
+                                  parts = line.split()
+                                  if parts[2] not in keep_locs:
+                                      assert parts[3].startswith(("en-US/", "browser/locale/en-US/")), f"unaliased browser locale line: {line}"
+                      found_browser_omni = True
+          rc = proc.wait()
+          assert rc == 0, f"zstd -dc exit {rc}"
+          need_twemoji = not target.startswith("mac.")
+          assert found_ini and found_root_omni and found_browser_omni and (found_twemoji or not need_twemoji), (
+              f"missing core files: ini={found_ini} root={found_root_omni} browser={found_browser_omni} twemoji={found_twemoji}"
+          )
+          assert not extra_fonts, f"unexpected bundled fonts in browser archive: {extra_fonts[:10]}"
+          if target.startswith("lin."):
+              assert found_fontconfig, "missing Linux fontconfig/windows/fonts.conf"
+          print(f"VERIFIED {zst_path}: entries={count} bytes={pathlib.Path(zst_path).stat().st_size} sha256={sha256}", flush=True)
+          PY
+          ls -lh out/
+          gh release upload "$TAG" -R "${{ github.repository }}" "out/$zst_name" "out/$report_name" --clobber
+
+  release:
+    needs: [trim, fonts-win]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v159.0-beta.44-stealth.1
+      FONTS_TAG: fonts-win-v1
+    steps:
+      - name: 汇总统计、清理临时附件并转正式 Release
+        run: |
+          mkdir -p reports
+          gh release download "$TAG" -R "${{ github.repository }}" -p "*.trim.json" -D reports
+          python3 - <<'PY'
+          import glob, json
+          for p in sorted(glob.glob("reports/*.trim.json")):
+              d = json.load(open(p, encoding="utf-8"))
+              print(f"{p}: before_zip={d['before_archive_bytes']} after_zst={d['after_archive_bytes']} before_raw={d['before_raw_bytes']} after_raw={d['after_raw_bytes']} sha256={d.get('sha256','')} kept={d['kept_files']} dropped={d['dropped_files']} elapsed={d['elapsed_sec']}s")
+          PY
+          for p in reports/*.trim.json; do
+            gh release delete-asset "$TAG" "$(basename "$p")" -R "${{ github.repository }}" --yes || true
+          done
+          gh release edit "$TAG" -R "${{ github.repository }}" --prerelease=false --latest
+          gh release view "$TAG" -R "${{ github.repository }}" --json tagName,url,isPrerelease,assets --jq '{tagName,url,isPrerelease,assets:[.assets[]|{name,size}]}'
+          gh release view "$FONTS_TAG" -R "${{ github.repository }}" --json tagName,url,isPrerelease,assets --jq '{tagName,url,isPrerelease,assets:[.assets[]|{name,size}]}'

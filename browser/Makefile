@@ -172,34 +172,31 @@ preflight:
 	fi
 	python3 scripts/preflight.py $(cf_source_dir)
 
-package-linux: fonts-extract
+package-linux:
 	python3 scripts/package.py linux \
 		--includes \
 			settings/properties.json \
 			bundle/fontconfig \
 		--version $(version) \
 		--release $(release) \
-		--arch $(arch) \
-		--fonts windows macos linux
+		--arch $(arch)
 
-package-macos: fonts-extract
+package-macos:
 	python3 scripts/package.py macos \
 		--includes \
 			settings/properties.json \
 		--version $(version) \
 		--release $(release) \
-		--arch $(arch) \
-		--fonts windows macos linux
+		--arch $(arch)
 
-package-windows: fonts-extract
+package-windows:
 	python3 scripts/package.py windows \
 		--includes \
 			settings/properties.json \
 			~/.mozbuild/vs/VC/Redist/MSVC/*/$(vcredist_arch)/Microsoft.VC*.CRT/*.dll \
 		--version $(version) \
 		--release $(release) \
-		--arch $(arch) \
-		--fonts windows macos linux
+		--arch $(arch)
 
 run:
 	cd $(cf_source_dir) \
