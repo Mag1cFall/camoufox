@@ -1,0 +1,2256 @@
+diff --git a/docshell/base/nsDocShell.cpp b/docshell/base/nsDocShell.cpp
+--- a/docshell/base/nsDocShell.cpp
++++ b/docshell/base/nsDocShell.cpp
+@@ -3082,7 +3082,19 @@
+ }
+ 
+ bool nsDocShell::ShouldOverrideHasFocus() const {
+-  return mOverrideHasFocus;
++  if (mOverrideHasFocus) {
++    return true;
++  }
++  if (mItemType == typeContent && mBrowsingContext &&
++      mBrowsingContext->IsTopContent() &&
++      Preferences::GetBool("fission.camoufox.share_user_context_process",
++                           false)) {
++    Document* doc = const_cast<nsDocShell*>(this)->GetDocument();
++    if (doc && !doc->Hidden()) {
++      return true;
++    }
++  }
++  return false;
+ }
+ 
+ NS_IMETHODIMP
+diff --git a/dom/base/Document.cpp b/dom/base/Document.cpp
+index 11effdcb40..72fc3648b4 100644
+--- a/dom/base/Document.cpp
++++ b/dom/base/Document.cpp
+@@ -7,6 +7,9 @@
+  */
+ 
+ #include "mozilla/dom/Document.h"
++#include "mozilla/dom/NavigatorManager.h"
++#include "mozilla/dom/RoverfoxStorageManager.h"
++#include "mozilla/Mutex.h"
+ 
+ #include <inttypes.h>
+ #include <stdlib.h>
+@@ -20986,10 +20989,38 @@ nsAtom* Document::GetContentLanguageAsAtomForStyle() const {
+   return nullptr;
+ }
+ 
++static nsAtom* PerContextDefaultLanguageAtom(const Document* aDoc) {
++  if (!aDoc || aDoc->IsInChromeDocShell()) {
++    return nullptr;
++  }
++  const uint32_t ucid = RoverfoxStorageManager::UserContextId(aDoc);
++  if (ucid == 0) {
++    return nullptr;
++  }
++  nsAutoString ctxLocale;
++  if (!NavigatorManager::GetLocale(ucid, ctxLocale) || ctxLocale.IsEmpty()) {
++    return nullptr;
++  }
++  nsAutoCString lower;
++  CopyUTF16toUTF8(ctxLocale, lower);
++  ToLowerCase(lower);
++  static mozilla::Mutex sLangAtomMutex("CamoufoxPerContextLangAtom");
++  static nsTHashMap<nsCStringHashKey, RefPtr<nsAtom>>* sLangAtoms = nullptr;
++  mozilla::MutexAutoLock lock(sLangAtomMutex);
++  if (!sLangAtoms) {
++    sLangAtoms = new nsTHashMap<nsCStringHashKey, RefPtr<nsAtom>>();
++  }
++  return sLangAtoms->LookupOrInsertWith(
++      lower, [&] { return NS_Atomize(lower); });
++}
++
+ nsAtom* Document::GetLanguageForStyle() const {
+   if (nsAtom* lang = GetContentLanguageAsAtomForStyle()) {
+     return lang;
+   }
++  if (nsAtom* ctxLang = PerContextDefaultLanguageAtom(this)) {
++    return ctxLang;
++  }
+   return mLanguageFromCharset;
+ }
+ 
+@@ -20999,7 +21030,13 @@ void Document::GetContentLanguageForBindings(DOMString& aString) const {
+ 
+ const LangGroupFontPrefs* Document::GetFontPrefsForLang(
+     nsAtom* aLanguage) const {
+-  nsAtom* lang = aLanguage ? aLanguage : mLanguageFromCharset;
++  nsAtom* lang = aLanguage;
++  if (!lang) {
++    lang = PerContextDefaultLanguageAtom(this);
++  }
++  if (!lang) {
++    lang = mLanguageFromCharset;
++  }
+   return StaticPresData::Get()->GetFontPrefsForLang(lang);
+ }
+ 
+diff --git a/dom/base/FontListManager.cpp b/dom/base/FontListManager.cpp
+index cf06d78266..8b462254c5 100644
+--- a/dom/base/FontListManager.cpp
++++ b/dom/base/FontListManager.cpp
+@@ -9,8 +9,12 @@ namespace dom {
+ // The list itself lives in RoverfoxStorageManager, which every process reads:
+ // a context's documents land in any content process, and only the first one
+ // calls the setter. This is each process's parsed copy.
++struct CachedFontList {
++  uint64_t generation = 0;
++  nsTHashSet<nsCString> fonts;
++};
+ static Mutex sFontListMutex("FontListManager");
+-static nsTHashMap<nsUint32HashKey, nsTHashSet<nsCString>> sFontLists;
++static nsTHashMap<nsUint32HashKey, CachedFontList> sFontLists;
+ static thread_local uint32_t sCurrentContextId = 0;
+ 
+ static nsString FontListKey(uint32_t aId) {
+@@ -44,21 +48,29 @@ static nsTHashSet<nsCString> ParseFontList(const nsAString& aFontList) {
+ 
+ void FontListManager::SetFontList(uint32_t aId, const nsAString& aFontList) {
+   RoverfoxStorageManager::PutString(FontListKey(aId), aFontList);
++  const uint64_t gen = RoverfoxStorageManager::Generation();
+   MutexAutoLock lock(sFontListMutex);
+-  sFontLists.InsertOrUpdate(aId, ParseFontList(aFontList));
++  sFontLists.InsertOrUpdate(aId, CachedFontList{gen, ParseFontList(aFontList)});
+ }
+ 
+-// Parses the context's list into this process's copy the first time it is
+-// needed. An absent list is not remembered: another process may set it later.
+ static bool EnsureFontList(uint32_t aId) {
++  const uint64_t gen = RoverfoxStorageManager::Generation();
+   {
+     MutexAutoLock lock(sFontListMutex);
+-    if (sFontLists.Contains(aId)) return true;
++    if (auto entry = sFontLists.Lookup(aId)) {
++      if (entry.Data().generation == gen) {
++        return true;
++      }
++    }
+   }
+   nsAutoString list;
+-  if (!RoverfoxStorageManager::GetString(FontListKey(aId), list)) return false;
++  if (!RoverfoxStorageManager::GetString("fontlist_", aId, list)) {
++    MutexAutoLock lock(sFontListMutex);
++    sFontLists.Remove(aId);
++    return false;
++  }
+   MutexAutoLock lock(sFontListMutex);
+-  sFontLists.InsertOrUpdate(aId, ParseFontList(list));
++  sFontLists.InsertOrUpdate(aId, CachedFontList{gen, ParseFontList(list)});
+   return true;
+ }
+ 
+@@ -68,7 +80,10 @@ bool FontListManager::IsFontAllowed(uint32_t aId,
+                                      const nsACString& aFontName) {
+   if (!EnsureFontList(aId)) return true;
+   MutexAutoLock lock(sFontListMutex);
+-  return sFontLists.Lookup(aId).Data().Contains(aFontName);
++  if (auto entry = sFontLists.Lookup(aId)) {
++    return entry.Data().fonts.Contains(aFontName);
++  }
++  return true;
+ }
+ 
+ void FontListManager::SetCurrentContext(uint32_t aId) {
+diff --git a/dom/base/Navigator.cpp b/dom/base/Navigator.cpp
+index 62868d0cd2..715c5e71ba 100644
+--- a/dom/base/Navigator.cpp
++++ b/dom/base/Navigator.cpp
+@@ -431,6 +431,32 @@ void Navigator::GetLanguage(nsAString& aLanguage) {
+ }
+ 
+ void Navigator::GetLanguages(nsTArray<nsString>& aLanguages) {
++  if (mWindow) {
++    const uint32_t ucid = RoverfoxStorageManager::UserContextId(mWindow);
++    nsAutoString storedLangs;
++    if (ucid != 0 && NavigatorManager::GetLanguages(ucid, storedLangs)) {
++      aLanguages.Clear();
++      nsAutoString rem(storedLangs);
++      while (!rem.IsEmpty()) {
++        int32_t comma = rem.FindChar(',');
++        nsAutoString tok;
++        if (comma >= 0) {
++          tok = Substring(rem, 0, comma);
++          rem.Cut(0, comma + 1);
++        } else {
++          tok = rem;
++          rem.Truncate();
++        }
++        tok.Trim(" \t");
++        if (!tok.IsEmpty()) {
++          aLanguages.AppendElement(tok);
++        }
++      }
++      if (!aLanguages.IsEmpty()) {
++        return;
++      }
++    }
++  }
+   BrowsingContext* bc = mWindow ? mWindow->GetBrowsingContext() : nullptr;
+   if (bc) {
+     const nsCString& languageOverride = bc->Top()->GetLanguageOverride();
+@@ -1024,6 +1050,19 @@ uint32_t Navigator::MaxTouchPoints(CallerType aCallerType) {
+   if (detached) {
+     return stock;
+   }
++  {
++    const uint32_t ucid =
++        RoverfoxStorageManager::UserContextId(mWindow ? mWindow->GetExtantDoc() : nullptr);
++    uint32_t mtp = 0;
++    if (RoverfoxStorageManager::GetUint("nav_mtp_", ucid, mtp)) {
++      if (aCallerType != CallerType::System &&
++          nsContentUtils::ShouldResistFingerprinting(
++              GetDocShell(), RFPTarget::MaxTouchPointsCollapse)) {
++        return nsRFPService::CollapseMaxTouchPoints(mtp);
++      }
++      return mtp;
++    }
++  }
+   if (auto value = MaskConfig::GetUint32("navigator.maxTouchPoints")) {
+     if (aCallerType != CallerType::System &&
+         nsContentUtils::ShouldResistFingerprinting(
+diff --git a/dom/base/NavigatorManager.h b/dom/base/NavigatorManager.h
+index d46baea18b..f80168dafc 100644
+--- a/dom/base/NavigatorManager.h
++++ b/dom/base/NavigatorManager.h
+@@ -96,6 +96,17 @@ class NavigatorManager {
+   static bool IsAppVersionFunctionEnabledForWebIDL(JSContext* aCx,
+                                                    JSObject* aObj);
+ 
++  static bool GetLanguages(uint32_t aId, nsAString& aOut) {
++    return RoverfoxStorageManager::GetString("nav_langs_", aId, aOut);
++  }
++
++  static bool GetAcceptLanguage(uint32_t aId, nsAString& aOut) {
++    return RoverfoxStorageManager::GetString("nav_al_", aId, aOut);
++  }
++
++  static bool GetLocale(uint32_t aId, nsAString& aOut) {
++    return RoverfoxStorageManager::GetString("nav_loc_", aId, aOut);
++  }
+ };
+ 
+ }  // namespace dom
+diff --git a/dom/base/ScreenDimensionManager.h b/dom/base/ScreenDimensionManager.h
+index 892ccd7958..677614d346 100644
+--- a/dom/base/ScreenDimensionManager.h
++++ b/dom/base/ScreenDimensionManager.h
+@@ -61,6 +61,89 @@ class ScreenDimensionManager {
+     return true;
+   }
+ 
++  static bool GetSignedInt(const char* aPrefix, uint32_t aId, int32_t& aOut) {
++    nsAutoString raw;
++    if (!RoverfoxStorageManager::GetString(aPrefix, aId, raw)) {
++      return false;
++    }
++    nsresult rv;
++    int32_t val = raw.ToInteger(&rv);
++    if (NS_FAILED(rv)) {
++      return false;
++    }
++    aOut = val;
++    return true;
++  }
++
++  static bool GetAvailRect(uint32_t aId, int32_t& aLeft, int32_t& aTop,
++                           int32_t& aWidth, int32_t& aHeight) {
++    uint32_t w = 0, h = 0;
++    if (!RoverfoxStorageManager::GetUint("scr_aw_", aId, w) ||
++        !RoverfoxStorageManager::GetUint("scr_ah_", aId, h) || !w || !h) {
++      return false;
++    }
++    int32_t l = 0, t = 0;
++    GetSignedInt("scr_al_", aId, l);
++    GetSignedInt("scr_at_", aId, t);
++    aLeft = l;
++    aTop = t;
++    aWidth = static_cast<int32_t>(w);
++    aHeight = static_cast<int32_t>(h);
++    return true;
++  }
++
++  static bool GetOuterSize(uint32_t aId, int32_t& aWidth, int32_t& aHeight) {
++    uint32_t w = 0, h = 0;
++    if (!RoverfoxStorageManager::GetUint("win_ow_", aId, w) ||
++        !RoverfoxStorageManager::GetUint("win_oh_", aId, h) || !w || !h) {
++      return false;
++    }
++    aWidth = static_cast<int32_t>(w);
++    aHeight = static_cast<int32_t>(h);
++    return true;
++  }
++
++  static bool GetScreenXY(uint32_t aId, int32_t& aX, int32_t& aY) {
++    int32_t x = 0, y = 0;
++    if (!GetSignedInt("win_sx_", aId, x) || !GetSignedInt("win_sy_", aId, y)) {
++      return false;
++    }
++    aX = x;
++    aY = y;
++    return true;
++  }
++
++  static bool GetInnerScreenXY(uint32_t aId, double& aX, double& aY) {
++    nsAutoString rawX, rawY;
++    if (!RoverfoxStorageManager::GetString("win_isx_", aId, rawX) ||
++        !RoverfoxStorageManager::GetString("win_isy_", aId, rawY)) {
++      return false;
++    }
++    nsresult rvX, rvY;
++    double x = rawX.ToDouble(&rvX);
++    double y = rawY.ToDouble(&rvY);
++    if (NS_FAILED(rvX) || NS_FAILED(rvY)) {
++      return false;
++    }
++    aX = x;
++    aY = y;
++    return true;
++  }
++
++  static bool GetDevicePixelRatio(uint32_t aId, double& aDpr) {
++    nsAutoString raw;
++    if (!RoverfoxStorageManager::GetString("win_dpr_", aId, raw)) {
++      return false;
++    }
++    nsresult rv;
++    double val = raw.ToDouble(&rv);
++    if (NS_FAILED(rv) || val <= 0.0) {
++      return false;
++    }
++    aDpr = val;
++    return true;
++  }
++
+   // WebIDL Func= gates. Each returns false once the matching setter has run,
+   // which is what removes the function from the page's view of window.
+   static bool IsDimensionsFunctionEnabledForWebIDL(JSContext* aCx,
+diff --git a/dom/base/SpeechVoicesManager.cpp b/dom/base/SpeechVoicesManager.cpp
+index 1ea0ab7551..e18ce0523b 100644
+--- a/dom/base/SpeechVoicesManager.cpp
++++ b/dom/base/SpeechVoicesManager.cpp
+@@ -90,6 +90,62 @@ void SpeechVoicesManager::DisableFunction(uint32_t aId) {
+   RoverfoxStorageManager::MarkSetterUsed("spvoices", aId);
+ }
+ 
++struct CachedVoiceEntries {
++  uint64_t generation = 0;
++  nsTArray<SpeechVoiceEntry> entries;
++};
++static nsTHashMap<nsUint32HashKey, CachedVoiceEntries> sVoiceEntriesMap;
++
++bool SpeechVoicesManager::GetVoiceEntries(uint32_t aUserContextId,
++                                          nsTArray<SpeechVoiceEntry>& aOut) {
++  if (aUserContextId == 0) {
++    return false;
++  }
++  const uint64_t gen = RoverfoxStorageManager::Generation();
++  {
++    MutexAutoLock lock(sVoicesMutex);
++    if (auto entry = sVoiceEntriesMap.Lookup(aUserContextId)) {
++      if (entry.Data().generation == gen) {
++        aOut = entry.Data().entries.Clone();
++        return true;
++      }
++    }
++  }
++  nsAutoString jsonStr;
++  if (!RoverfoxStorageManager::GetString("spvoices_json_", aUserContextId,
++                                         jsonStr)) {
++    MutexAutoLock lock(sVoicesMutex);
++    sVoiceEntriesMap.Remove(aUserContextId);
++    return false;
++  }
++  nsTArray<SpeechVoiceEntry> parsed;
++  const auto arr = nlohmann::json::parse(
++      NS_ConvertUTF16toUTF8(jsonStr).get(), nullptr, false);
++  if (arr.is_array()) {
++    for (const auto& item : arr) {
++      if (!item.is_object()) continue;
++      SpeechVoiceEntry v;
++      if (item.contains("name") && item["name"].is_string()) {
++        v.mName = NS_ConvertUTF8toUTF16(item["name"].get<std::string>());
++      }
++      if (item.contains("lang") && item["lang"].is_string()) {
++        v.mLang = NS_ConvertUTF8toUTF16(item["lang"].get<std::string>());
++      }
++      if (item.contains("voiceUri") && item["voiceUri"].is_string()) {
++        v.mUri = NS_ConvertUTF8toUTF16(item["voiceUri"].get<std::string>());
++      }
++      v.mIsDefault = item.value("isDefault", false);
++      v.mIsLocalService = item.value("isLocalService", true);
++      parsed.AppendElement(std::move(v));
++    }
++  }
++  aOut = parsed.Clone();
++  MutexAutoLock lock(sVoicesMutex);
++  sVoiceEntriesMap.InsertOrUpdate(aUserContextId,
++                                  CachedVoiceEntries{gen, std::move(parsed)});
++  return true;
++}
++
+ bool SpeechVoicesManager::IsFunctionEnabledForWebIDL(JSContext* aCx,
+                                                       JSObject* aObj) {
+   return RoverfoxStorageManager::IsSetterOffered(aObj, "spvoices");
+diff --git a/dom/base/SpeechVoicesManager.h b/dom/base/SpeechVoicesManager.h
+index 90e1ca117c..cab0ed97dc 100644
+--- a/dom/base/SpeechVoicesManager.h
++++ b/dom/base/SpeechVoicesManager.h
+@@ -7,16 +7,27 @@
+ #include "nsHashKeys.h"
+ #include "nsTHashSet.h"
+ #include "RoverfoxStorageManager.h"
++#include "nsTArray.h"
+ 
+ namespace mozilla {
+ namespace dom {
+ 
++struct SpeechVoiceEntry {
++  nsString mName;
++  nsString mLang;
++  nsString mUri;
++  bool mIsDefault = false;
++  bool mIsLocalService = true;
++};
++
+ class SpeechVoicesManager {
+  public:
+   static void SetVoices(uint32_t aUserContextId, const nsAString& aVoiceList);
+   static bool HasVoices(uint32_t aUserContextId);
+   static bool IsVoiceAllowed(uint32_t aUserContextId,
+                               const nsAString& aVoiceName);
++  static bool GetVoiceEntries(uint32_t aUserContextId,
++                              nsTArray<SpeechVoiceEntry>& aOut);
+   static void DisableFunction(uint32_t aId);
+   static bool IsFunctionEnabledForWebIDL(JSContext* aCx, JSObject* aObj);
+ };
+diff --git a/dom/base/VisualViewport.cpp b/dom/base/VisualViewport.cpp
+index 58896e79c7..df006d9c6d 100644
+--- a/dom/base/VisualViewport.cpp
++++ b/dom/base/VisualViewport.cpp
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "VisualViewport.h"
++#include <cmath>
+ 
+ #include "DocumentInlines.h"
+ #include "mozilla/EventDispatcher.h"
+@@ -103,6 +104,16 @@ CSSSize VisualViewport::VisualViewportSize() const {
+         size = CSSRect::FromAppUnits(sf->GetScrollPortRect().Size());
+       }
+     }
++    if (nsPresContext* pc = presShell->GetPresContext()) {
++      float overrideDpr = pc->GetOverrideDPPX();
++      if (overrideDpr > 0.0f && overrideDpr != 1.0f && !pc->IsChrome() &&
++          pc->AppUnitsPerDevPixel() == AppUnitsPerCSSPixel()) {
++        size.width = float(std::round(double(size.width) * overrideDpr) /
++                           double(overrideDpr));
++        size.height = float(std::round(double(size.height) * overrideDpr) /
++                            double(overrideDpr));
++      }
++    }
+   }
+   return size;
+ }
+diff --git a/dom/base/WebGLParamsManager.cpp b/dom/base/WebGLParamsManager.cpp
+index 1183efa077..5a04262cea 100644
+--- a/dom/base/WebGLParamsManager.cpp
++++ b/dom/base/WebGLParamsManager.cpp
+@@ -1,9 +1,170 @@
+ /* Camoufox: Per-context WebGL parameter manager */
+ #include "WebGLParamsManager.h"
+ 
++#include "MaskConfig.hpp"
++#include "mozilla/Mutex.h"
++#include "nsTHashMap.h"
++
+ namespace mozilla {
+ namespace dom {
+ 
++struct CachedWebGLConfig {
++  uint64_t generation = 0;
++  bool present = false;
++  nlohmann::json root;
++};
++
++static Mutex sWebGLCfgMutex("WebGLParamsManager");
++static nsTHashMap<nsUint32HashKey, CachedWebGLConfig> sWebGLConfigs;
++
++static bool WithWebGLConfig(uint32_t aId,
++                            const std::function<void(const nlohmann::json&)>& aFn) {
++  if (aId == 0) {
++    return false;
++  }
++  const uint64_t gen = RoverfoxStorageManager::Generation();
++  {
++    MutexAutoLock lock(sWebGLCfgMutex);
++    if (auto entry = sWebGLConfigs.Lookup(aId)) {
++      if (entry.Data().generation == gen) {
++        if (!entry.Data().present) return false;
++        aFn(entry.Data().root);
++        return true;
++      }
++    }
++  }
++  nsAutoString jsonStr;
++  if (!RoverfoxStorageManager::GetString("webgl_cfg_", aId, jsonStr)) {
++    MutexAutoLock lock(sWebGLCfgMutex);
++    sWebGLConfigs.InsertOrUpdate(aId, CachedWebGLConfig{gen, false, {}});
++    return false;
++  }
++  nlohmann::json parsed = nlohmann::json::parse(
++      NS_ConvertUTF16toUTF8(jsonStr).get(), nullptr, false);
++  bool ok = parsed.is_object();
++  MutexAutoLock lock(sWebGLCfgMutex);
++  sWebGLConfigs.InsertOrUpdate(
++      aId, CachedWebGLConfig{gen, ok, ok ? std::move(parsed) : nlohmann::json()});
++  if (!ok) return false;
++  aFn(sWebGLConfigs.Lookup(aId).Data().root);
++  return true;
++}
++
++static const nlohmann::json* LookupParam(const nlohmann::json& aRoot,
++                                         uint32_t aPname, bool aIsWebGL2) {
++  const char* key = aIsWebGL2 ? "params2" : "params";
++  auto it = aRoot.find(key);
++  if (it == aRoot.end() || !it->is_object()) {
++    return nullptr;
++  }
++  std::string k = std::to_string(aPname);
++  auto pit = it->find(k);
++  if (pit == it->end()) {
++    return nullptr;
++  }
++  return &(*pit);
++}
++
++bool WebGLParamsManager::HasConfig(uint32_t aId) {
++  return WithWebGLConfig(aId, [](const nlohmann::json&) {});
++}
++
++std::optional<
++    std::variant<int64_t, bool, double, std::string, std::nullptr_t>>
++WebGLParamsManager::GLParam(uint32_t aId, uint32_t aPname, bool aIsWebGL2) {
++  std::optional<
++      std::variant<int64_t, bool, double, std::string, std::nullptr_t>>
++      result;
++  WithWebGLConfig(aId, [&](const nlohmann::json& root) {
++    const nlohmann::json* val = LookupParam(root, aPname, aIsWebGL2);
++    if (!val) return;
++    if (val->is_null()) {
++      result = nullptr;
++    } else if (val->is_boolean()) {
++      result = val->get<bool>();
++    } else if (val->is_number_integer()) {
++      result = val->get<int64_t>();
++    } else if (val->is_number_float()) {
++      result = val->get<double>();
++    } else if (val->is_string()) {
++      result = val->get<std::string>();
++    }
++  });
++  return result;
++}
++
++bool WebGLParamsManager::GetFloat2Param(uint32_t aId, uint32_t aPname,
++                                        bool aIsWebGL2,
++                                        std::array<float, 2>& aOut) {
++  bool found = false;
++  WithWebGLConfig(aId, [&](const nlohmann::json& root) {
++    const nlohmann::json* val = LookupParam(root, aPname, aIsWebGL2);
++    if (!val || !val->is_array() || val->size() != 2) return;
++    if ((*val)[0].is_number() && (*val)[1].is_number()) {
++      aOut[0] = (*val)[0].get<float>();
++      aOut[1] = (*val)[1].get<float>();
++      found = true;
++    }
++  });
++  return found;
++}
++
++bool WebGLParamsManager::GetInt2Param(uint32_t aId, uint32_t aPname,
++                                      bool aIsWebGL2,
++                                      std::array<int32_t, 2>& aOut) {
++  bool found = false;
++  WithWebGLConfig(aId, [&](const nlohmann::json& root) {
++    const nlohmann::json* val = LookupParam(root, aPname, aIsWebGL2);
++    if (!val || !val->is_array() || val->size() != 2) return;
++    if ((*val)[0].is_number() && (*val)[1].is_number()) {
++      aOut[0] = (*val)[0].get<int32_t>();
++      aOut[1] = (*val)[1].get<int32_t>();
++      found = true;
++    }
++  });
++  return found;
++}
++
++std::optional<std::array<int32_t, 3>> WebGLParamsManager::MShaderData(
++    uint32_t aId, uint32_t aShaderType, uint32_t aPrecisionType,
++    bool aIsWebGL2) {
++  std::optional<std::array<int32_t, 3>> result;
++  WithWebGLConfig(aId, [&](const nlohmann::json& root) {
++    const char* key = aIsWebGL2 ? "shader2" : "shader";
++    auto it = root.find(key);
++    if (it == root.end() || !it->is_object()) return;
++    std::string k =
++        std::to_string(aShaderType) + "," + std::to_string(aPrecisionType);
++    auto sit = it->find(k);
++    if (sit == it->end() || !sit->is_object()) return;
++    if (sit->contains("rangeMin") && sit->contains("rangeMax") &&
++        sit->contains("precision")) {
++      result = std::array<int32_t, 3>{(*sit)["rangeMin"].get<int32_t>(),
++                                      (*sit)["rangeMax"].get<int32_t>(),
++                                      (*sit)["precision"].get<int32_t>()};
++    }
++  });
++  return result;
++}
++
++bool WebGLParamsManager::GetSupportedExtensions(
++    uint32_t aId, bool aIsWebGL2, std::vector<std::string>& aOut) {
++  bool found = false;
++  WithWebGLConfig(aId, [&](const nlohmann::json& root) {
++    const char* key = aIsWebGL2 ? "exts2" : "exts";
++    auto it = root.find(key);
++    if (it == root.end() || !it->is_array()) return;
++    aOut.clear();
++    for (const auto& item : *it) {
++      if (item.is_string()) {
++        aOut.push_back(item.get<std::string>());
++      }
++    }
++    found = !aOut.empty();
++  });
++  return found;
++}
++
+ void WebGLParamsManager::SetVendor(uint32_t aId, const nsAString& aValue) {
+   nsAutoString key;
+   key.AppendPrintf("webgl_vendor_%u", aId);
+diff --git a/dom/base/WebGLParamsManager.h b/dom/base/WebGLParamsManager.h
+index 06de6922f3..20acc7b537 100644
+--- a/dom/base/WebGLParamsManager.h
++++ b/dom/base/WebGLParamsManager.h
+@@ -2,6 +2,13 @@
+ #ifndef mozilla_dom_WebGLParamsManager_h
+ #define mozilla_dom_WebGLParamsManager_h
+ 
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <variant>
++#include <vector>
++
+ #include "nsString.h"
+ #include "RoverfoxStorageManager.h"
+ 
+@@ -14,6 +21,19 @@ class WebGLParamsManager {
+   static bool GetVendor(uint32_t aId, nsAString& aOut);
+   static void SetRenderer(uint32_t aId, const nsAString& aValue);
+   static bool GetRenderer(uint32_t aId, nsAString& aOut);
++  static bool HasConfig(uint32_t aId);
++  static std::optional<
++      std::variant<int64_t, bool, double, std::string, std::nullptr_t>>
++  GLParam(uint32_t aId, uint32_t aPname, bool aIsWebGL2);
++  static bool GetFloat2Param(uint32_t aId, uint32_t aPname, bool aIsWebGL2,
++                             std::array<float, 2>& aOut);
++  static bool GetInt2Param(uint32_t aId, uint32_t aPname, bool aIsWebGL2,
++                           std::array<int32_t, 2>& aOut);
++  static std::optional<std::array<int32_t, 3>> MShaderData(
++      uint32_t aId, uint32_t aShaderType, uint32_t aPrecisionType,
++      bool aIsWebGL2);
++  static bool GetSupportedExtensions(uint32_t aId, bool aIsWebGL2,
++                                     std::vector<std::string>& aOut);
+   static void DisableVendorFunction(uint32_t aId);
+   static void DisableRendererFunction(uint32_t aId);
+   static bool IsVendorFunctionEnabledForWebIDL(JSContext* aCx, JSObject* aObj);
+diff --git a/dom/base/nsContentUtils.cpp b/dom/base/nsContentUtils.cpp
+index 6d23c2ed28..77fa60af0b 100644
+--- a/dom/base/nsContentUtils.cpp
++++ b/dom/base/nsContentUtils.cpp
+@@ -171,6 +171,8 @@
+ #include "mozilla/dom/DeprecationReportBody.h"
+ #include "mozilla/dom/DocGroup.h"
+ #include "mozilla/dom/Document.h"
++#include "mozilla/dom/NavigatorManager.h"
++#include "mozilla/dom/RoverfoxStorageManager.h"
+ #include "mozilla/dom/DocumentFragment.h"
+ #include "mozilla/dom/DocumentInlines.h"
+ #include "mozilla/dom/DocumentOrShadowRoot.h"
+@@ -5790,11 +5792,99 @@ static PropertiesFile GetMaybeSpoofedPropertiesFile(PropertiesFile aFile,
+   return aFile;
+ }
+ 
++static nsTHashMap<nsCStringHashKey, nsCOMPtr<nsIStringBundle>>*
++    sPerLocaleBundles = nullptr;
++
++static nsCString ResolveShippedLocalePack(const nsAString& aLocale) {
++  nsAutoCString lower;
++  CopyUTF16toUTF8(aLocale, lower);
++  ToLowerCase(lower);
++  if (StringBeginsWith(lower, "zh-tw"_ns) ||
++      StringBeginsWith(lower, "zh-hant"_ns) ||
++      StringBeginsWith(lower, "zh-hk"_ns) ||
++      StringBeginsWith(lower, "zh-mo"_ns)) {
++    return "zh-TW"_ns;
++  }
++  if (StringBeginsWith(lower, "zh"_ns)) {
++    return "zh-CN"_ns;
++  }
++  if (StringBeginsWith(lower, "ja"_ns)) {
++#ifdef XP_MACOSX
++    return "ja-JP-mac"_ns;
++#else
++    return "ja"_ns;
++#endif
++  }
++  if (StringBeginsWith(lower, "ko"_ns)) {
++    return "ko"_ns;
++  }
++  if (StringBeginsWith(lower, "fr"_ns)) {
++    return "fr"_ns;
++  }
++  if (StringBeginsWith(lower, "de"_ns)) {
++    return "de"_ns;
++  }
++  return "en-US"_ns;
++}
++
++static bool TryFormatPerContextLocalizedString(
++    PropertiesFile aFile, const char* aKey,
++    const Document* aDocument, const nsTArray<nsString>& aParams,
++    nsAString& aResult) {
++  if (!NS_IsMainThread() || !aDocument) {
++    return false;
++  }
++  const char* relPath = nullptr;
++  if (aFile == PropertiesFile::DOM_PROPERTIES) {
++    relPath = "global/dom/dom.properties";
++  } else if (aFile == PropertiesFile::FORMS_PROPERTIES) {
++    relPath = "global/layout/HtmlForm.properties";
++  } else {
++    return false;
++  }
++  const uint32_t ucid = mozilla::dom::RoverfoxStorageManager::UserContextId(aDocument);
++  if (ucid == 0) {
++    return false;
++  }
++  nsAutoString ctxLocale;
++  if (!mozilla::dom::NavigatorManager::GetLocale(ucid, ctxLocale) ||
++      ctxLocale.IsEmpty()) {
++    return false;
++  }
++  nsCString pack = ResolveShippedLocalePack(ctxLocale);
++  nsAutoCString url;
++  url.AppendPrintf("resource://gre/chrome/%s/locale/%s/%s",
++                   pack.get(), pack.get(), relPath);
++  if (!sPerLocaleBundles) {
++    sPerLocaleBundles =
++        new nsTHashMap<nsCStringHashKey, nsCOMPtr<nsIStringBundle>>();
++  }
++  nsCOMPtr<nsIStringBundle> bundle = sPerLocaleBundles->Get(url);
++  if (!bundle) {
++    nsCOMPtr<nsIStringBundleService> svc =
++        do_GetService(NS_STRINGBUNDLE_CONTRACTID);
++    if (!svc) {
++      return false;
++    }
++    if (NS_FAILED(svc->CreateBundle(url.get(), getter_AddRefs(bundle))) ||
++        !bundle) {
++      return false;
++    }
++    sPerLocaleBundles->InsertOrUpdate(url, bundle);
++  }
++  nsresult rv = aParams.IsEmpty() ? bundle->GetStringFromName(aKey, aResult)
++                                  : bundle->FormatStringFromName(aKey, aParams, aResult);
++  return NS_SUCCEEDED(rv);
++}
++
+ /* static */
+ nsresult nsContentUtils::GetMaybeLocalizedString(PropertiesFile aFile,
+                                                  const char* aKey,
+                                                  const Document* aDocument,
+                                                  nsAString& aResult) {
++  if (TryFormatPerContextLocalizedString(aFile, aKey, aDocument, {}, aResult)) {
++    return NS_OK;
++  }
+   return GetLocalizedString(
+       GetMaybeSpoofedPropertiesFile(aFile, aKey, aDocument), aKey, aResult);
+ }
+@@ -5810,6 +5900,10 @@ nsresult nsContentUtils::GetLocalizedString(PropertiesFile aFile,
+ nsresult nsContentUtils::FormatMaybeLocalizedString(
+     PropertiesFile aFile, const char* aKey, Document* aDocument,
+     const nsTArray<nsString>& aParams, nsAString& aResult) {
++  if (TryFormatPerContextLocalizedString(aFile, aKey, aDocument, aParams,
++                                         aResult)) {
++    return NS_OK;
++  }
+   return FormatLocalizedString(
+       GetMaybeSpoofedPropertiesFile(aFile, aKey, aDocument), aKey, aParams,
+       aResult);
+diff --git a/dom/base/nsFocusManager.cpp b/dom/base/nsFocusManager.cpp
+index a779c968c6..47618ead0b 100644
+--- a/dom/base/nsFocusManager.cpp
++++ b/dom/base/nsFocusManager.cpp
+@@ -22,6 +22,7 @@
+ #include "mozilla/Maybe.h"
+ #include "mozilla/PointerLockManager.h"
+ #include "mozilla/Preferences.h"
++#include "gfxPlatform.h"
+ #include "mozilla/PresShell.h"
+ #include "mozilla/Services.h"
+ #include "mozilla/StaticPrefs_accessibility.h"
+@@ -716,8 +717,14 @@ void nsFocusManager::WindowRaised(mozIDOMWindowProxy* aWindow,
+     }
+ 
+     // lower the existing window, if any. This shouldn't happen usually.
+-    if (nsCOMPtr<nsPIDOMWindowOuter> activeWindow = mActiveWindow) {
+-      WindowLowered(activeWindow, aActionId);
++    const bool keepSiblingWindowsActive =
++        gfxPlatform::IsHeadless() &&
++        Preferences::GetBool("fission.camoufox.share_user_context_process",
++                             false);
++    if (!keepSiblingWindowsActive) {
++      if (nsCOMPtr<nsPIDOMWindowOuter> activeWindow = mActiveWindow) {
++        WindowLowered(activeWindow, aActionId);
++      }
+     }
+   } else if (bc->IsTop()) {
+     BrowsingContext* active = GetActiveBrowsingContext();
+@@ -769,7 +776,11 @@ void nsFocusManager::WindowRaised(mozIDOMWindowProxy* aWindow,
+   if (XRE_IsParentProcess()) {
+     // Unsetting top-level focus upon lowering was inhibited to accommodate
+     // ATOK, so we need to do it here.
+-    BrowserParent::UnsetTopLevelWebFocusAll();
++    if (!(gfxPlatform::IsHeadless() &&
++          Preferences::GetBool("fission.camoufox.share_user_context_process",
++                               false))) {
++      BrowserParent::UnsetTopLevelWebFocusAll();
++    }
+     ActivateOrDeactivate(window, true);
+   }
+ 
+@@ -1755,6 +1766,17 @@ Maybe<uint64_t> nsFocusManager::SetFocusInner(Element* aNewContent,
+                      elementToFocus == mFocusedElement)) {
+     return Nothing();
+   }
++  if (XRE_IsContentProcess()) {
++    nsCOMPtr<nsIDocShell> checkDocShell = newWindow->GetDocShell();
++    if (checkDocShell &&
++        nsDocShell::Cast(checkDocShell)->ShouldOverrideHasFocus() &&
++        newWindow->GetFocusedElement() == elementToFocus) {
++      mFocusedWindow = newWindow;
++      mFocusedElement = elementToFocus;
++      SetFocusedBrowsingContext(newBrowsingContext, GenerateFocusActionId());
++      return Nothing();
++    }
++  }
+ 
+   MOZ_ASSERT(newBrowsingContext);
+ 
+@@ -2017,7 +2039,29 @@ Maybe<uint64_t> nsFocusManager::SetFocusInner(Element* aNewContent,
+       }
+     }
+ 
+-    Focus(newWindow, elementToFocus, aFlags, focusMovesToDifferentBC,
++    bool focusIsNewDoc = focusMovesToDifferentBC;
++    if (XRE_IsContentProcess() && focusMovesToDifferentBC && newDocShell &&
++        nsDocShell::Cast(newDocShell)->ShouldOverrideHasFocus() &&
++        focusedBrowsingContext &&
++        focusedBrowsingContext->Top() != browsingContextToFocus->Top()) {
++      // Switching from another independently focused headless window:
++      // blur any previous focused element within newWindow itself and avoid
++      // firing a spurious window-level focus event on newWindow.
++      focusIsNewDoc = false;
++      mFocusedElement = nullptr;
++      if (RefPtr<Element> prevInNew = newWindow->GetFocusedElement();
++          prevInNew && prevInNew != elementToFocus) {
++        mFocusedWindow = newWindow;
++        mFocusedElement = prevInNew;
++        SetFocusedBrowsingContext(newBrowsingContext, actionId);
++        if (!Blur(newBrowsingContext, newBrowsingContext, false, false, false,
++                  actionId, elementToFocus)) {
++          MaybeFixUpFocusWithinState(elementToFocus, mFocusedElement);
++          return Some(actionId);
++        }
++      }
++    }
++    Focus(newWindow, elementToFocus, aFlags, focusIsNewDoc,
+           aFocusChanged, false, aAdjustWidget, actionId, blurredInfo);
+   } else {
+     // otherwise, for inactive windows and when the caller cannot steal the
+diff --git a/dom/base/nsGlobalWindowInner.cpp b/dom/base/nsGlobalWindowInner.cpp
+index 920399da3c..cbfe025aaa 100644
+--- a/dom/base/nsGlobalWindowInner.cpp
++++ b/dom/base/nsGlobalWindowInner.cpp
+@@ -3857,6 +3857,17 @@ double nsGlobalWindowInner::GetDevicePixelRatio(CallerType aCallerType,
+     if (overrideDPPX > 0.0f) {
+       return overrideDPPX;
+     }
++    if (mDoc) {
++      double ctxDpr = 0.0;
++      if (ScreenDimensionManager::GetDevicePixelRatio(
++              RoverfoxStorageManager::UserContextId(mDoc), ctxDpr)) {
++        const int32_t unzoomed =
++            std::max(1, NSToIntRound(float(AppUnitsPerCSSPixel() / ctxDpr)));
++        return double(AppUnitsPerCSSPixel()) /
++               double(nsDeviceContext::ApplyFullZoomToAPD(
++                   unzoomed, presContext->GetFullZoom()));
++      }
++    }
+   }
+ 
+   // Camoufox: the identity's ratio is the screen's, at 100% zoom. Zoom scales
+diff --git a/dom/base/nsGlobalWindowOuter.cpp b/dom/base/nsGlobalWindowOuter.cpp
+index 7efb9483ea..9625e82952 100644
+--- a/dom/base/nsGlobalWindowOuter.cpp
++++ b/dom/base/nsGlobalWindowOuter.cpp
+@@ -13,6 +13,10 @@
+ 
+ // Local Includes
+ #include "Navigator.h"
++#include "NavigatorManager.h"
++#include "RoverfoxStorageManager.h"
++#include "ScreenDimensionManager.h"
++#include "js/RealmOptions.h"
+ #include "WindowDestroyedEvent.h"
+ #include "WindowNamedPropertiesHandler.h"
+ #include "mozilla/AntiTrackingUtils.h"
+@@ -2564,6 +2568,19 @@ nsresult nsGlobalWindowOuter::SetNewDocument(Document* aDocument,
+         JS::SetRealmTimeZoneOverride(jsapi.cx(), timezoneASCII.get());
+       }
+     }
++    nsAutoString storedLocale;
++    if (mInnerWindow && userContextId != 0 &&
++        mozilla::dom::NavigatorManager::GetLocale(userContextId,
++                                                  storedLocale) &&
++        !storedLocale.IsEmpty()) {
++      mozilla::dom::AutoJSAPI jsapi;
++      if (jsapi.Init(mInnerWindow)) {
++        if (JS::Realm* realm = JS::GetCurrentRealmOrNull(jsapi.cx())) {
++          NS_LossyConvertUTF16toASCII localeASCII(storedLocale);
++          JS::SetRealmLocaleOverride(realm, localeASCII.get());
++        }
++      }
++    }
+   }
+ 
+   // We no longer need the old inner window.  Start its destruction if
+@@ -3599,6 +3616,14 @@ CSSIntSize nsGlobalWindowOuter::GetOuterSize(CallerType aCallerType,
+     return {};
+   }
+ 
++  if (aCallerType != CallerType::System && mDoc) {
++    int32_t ow = 0, oh = 0;
++    if (ScreenDimensionManager::GetOuterSize(
++            RoverfoxStorageManager::UserContextId(mDoc), ow, oh)) {
++      return CSSIntSize(ow, oh);
++    }
++  }
++
+   // Windows showing documents in RDM panes and any subframes within them
+   // return the simulated device size.
+   if (mDoc) {
+@@ -3654,6 +3679,14 @@ CSSIntPoint nsGlobalWindowOuter::GetScreenXY(CallerType aCallerType,
+     return CSSIntPoint(0, 0);
+   }
+ 
++  if (aCallerType != CallerType::System && mDoc) {
++    int32_t sx = 0, sy = 0;
++    if (ScreenDimensionManager::GetScreenXY(
++            RoverfoxStorageManager::UserContextId(mDoc), sx, sy)) {
++      return CSSIntPoint(sx, sy);
++    }
++  }
++
+   nsCOMPtr<nsIBaseWindow> treeOwnerAsWin = GetTreeOwnerWindow();
+   if (!treeOwnerAsWin) {
+     aError.Throw(NS_ERROR_FAILURE);
+@@ -3740,6 +3773,14 @@ float nsGlobalWindowOuter::GetMozInnerScreenXOuter(CallerType aCallerType) {
+     return 0.0;
+   }
+ 
++  if (aCallerType != CallerType::System && mDoc) {
++    double isx = 0.0, isy = 0.0;
++    if (ScreenDimensionManager::GetInnerScreenXY(
++            RoverfoxStorageManager::UserContextId(mDoc), isx, isy)) {
++      return static_cast<float>(isx);
++    }
++  }
++
+   nsRect r = GetInnerScreenRect();
+   return nsPresContext::AppUnitsToFloatCSSPixels(r.x);
+ }
+@@ -3751,6 +3792,14 @@ float nsGlobalWindowOuter::GetMozInnerScreenYOuter(CallerType aCallerType) {
+     return 0.0;
+   }
+ 
++  if (aCallerType != CallerType::System && mDoc) {
++    double isx = 0.0, isy = 0.0;
++    if (ScreenDimensionManager::GetInnerScreenXY(
++            RoverfoxStorageManager::UserContextId(mDoc), isx, isy)) {
++      return static_cast<float>(isy);
++    }
++  }
++
+   nsRect r = GetInnerScreenRect();
+   return nsPresContext::AppUnitsToFloatCSSPixels(r.y);
+ }
+diff --git a/dom/base/nsScreen.cpp b/dom/base/nsScreen.cpp
+index 4f6f329e5c..245d434c14 100644
+--- a/dom/base/nsScreen.cpp
++++ b/dom/base/nsScreen.cpp
+@@ -253,8 +253,14 @@ CSSIntRect nsScreen::GetAvailRect() {
+   // Camoufox: the per-context API sets one size, so the available rect is the
+   // whole screen. That matches the generated fingerprints, whose availWidth /
+   // availHeight equal width / height, and keeps availWidth <= width true.
+-  if (uint32_t w = 0, h = 0; ScreenDimensionManager::GetDimensions(
+-          RoverfoxStorageManager::UserContextId(GetOwnerWindow()), w, h)) {
++  const uint32_t availCtxId =
++      RoverfoxStorageManager::UserContextId(GetOwnerWindow());
++  if (int32_t al = 0, at = 0, aw = 0, ah = 0;
++      ScreenDimensionManager::GetAvailRect(availCtxId, al, at, aw, ah)) {
++    return {al, at, aw, ah};
++  }
++  if (uint32_t w = 0, h = 0;
++      ScreenDimensionManager::GetDimensions(availCtxId, w, h)) {
+     return {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+   }
+   // Camoufox: report the spoofed available screen rect from the injected
+diff --git a/dom/canvas/CanvasRenderingContext2D.cpp b/dom/canvas/CanvasRenderingContext2D.cpp
+index 2f28cb5686..c0a487b0c9 100644
+--- a/dom/canvas/CanvasRenderingContext2D.cpp
++++ b/dom/canvas/CanvasRenderingContext2D.cpp
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "CanvasRenderingContext2D.h"
++#include <cmath>
+ 
+ #include <algorithm>
+ #include <numbers>
+@@ -4314,8 +4315,16 @@ bool CanvasRenderingContext2D::SetFontInternal(const nsACString& aFont,
+   // here we first apply to the size the equivalent of a conversion from device
+   // pixels to CSS pixels, to adjust for the difference in expectations from
+   // other nsFontMetrics clients.
+-  resizedFont.size =
+-      fontStyle->mSize.ScaledBy(1.0f / c->CSSToDevPixelScale().scale);
++  float overrideDpr = (!c->IsChrome()) ? c->GetOverrideDPPX() : 0.0f;
++  int32_t targetP2A = 0;
++  float cssToDevScale = c->CSSToDevPixelScale().scale;
++  if (overrideDpr > 0.0f) {
++    targetP2A = std::max(
++        1, static_cast<int32_t>(std::lround(
++               double(AppUnitsPerCSSPixel()) / double(overrideDpr))));
++    cssToDevScale = float(AppUnitsPerCSSPixel()) / float(targetP2A);
++  }
++  resizedFont.size = fontStyle->mSize.ScaledBy(1.0f / cssToDevScale);
+ 
+   // Quantize font size to avoid filling caches with thousands of fonts that
+   // differ by imperceptibly-tiny size deltas.
+@@ -4404,10 +4413,35 @@ bool CanvasRenderingContext2D::SetFontInternal(const nsACString& aFont,
+ #ifdef XP_WIN
+   params.allowForceGDIClassic = false;
+ #endif
+-  RefPtr<nsFontMetrics> metrics = c->GetMetricsFor(resizedFont, params);
+-
+-  gfxFontGroup* newFontGroup = metrics->GetThebesFontGroup();
+-  CurrentState().fontGroup = newFontGroup;
++  if (targetP2A > 0 &&
++      targetP2A != c->DeviceContext()->AppUnitsPerDevPixel()) {
++    gfxFontStyle style(
++        resizedFont.style, resizedFont.weight, resizedFont.width,
++        gfxFloat(resizedFont.size.ToAppUnits()) / targetP2A,
++        resizedFont.sizeAdjust, resizedFont.family.is_system_font,
++        c->DeviceContext()->IsPrinterContext(),
++#ifdef XP_WIN
++        params.allowForceGDIClassic,
++#endif
++        resizedFont.synthesisWeight == StyleFontSynthesis::Auto,
++        resizedFont.synthesisStyle,
++        resizedFont.synthesisSmallCaps == StyleFontSynthesis::Auto,
++        resizedFont.synthesisPosition == StyleFontSynthesis::Auto,
++        resizedFont.languageOverride);
++    resizedFont.AddFontFeaturesToStyle(&style, false);
++    style.featureValueLookup = params.featureValueLookup;
++    resizedFont.AddFontVariationsToStyle(&style);
++    gfxFloat devToCssSize =
++        gfxFloat(targetP2A) / gfxFloat(AppUnitsPerCSSPixel());
++    CurrentState().fontGroup = MakeRefPtr<gfxFontGroup>(
++        c, resizedFont.family.families, &style, params.language,
++        params.explicitLanguage, params.textPerf, params.userFontSet,
++        devToCssSize, resizedFont.variantEmoji);
++  } else {
++    RefPtr<nsFontMetrics> metrics = c->GetMetricsFor(resizedFont, params);
++    gfxFontGroup* newFontGroup = metrics->GetThebesFontGroup();
++    CurrentState().fontGroup = newFontGroup;
++  }
+   NS_ASSERTION(CurrentState().fontGroup, "Could not get font group");
+   CurrentState().specifiedFont = aFont;
+   CurrentState().resolvedFont = data.mUsedFont;
+@@ -7252,7 +7286,14 @@ void CanvasRenderingContext2D::GetAppUnitsValues(int32_t* aPerDevPixel,
+     return;
+   }
+   if (aPerDevPixel) {
+-    *aPerDevPixel = presContext->AppUnitsPerDevPixel();
++    float overrideDpr = presContext->GetOverrideDPPX();
++    if (overrideDpr > 0.0f && !presContext->IsChrome()) {
++      *aPerDevPixel = std::max(
++          1, static_cast<int32_t>(std::lround(
++                 double(AppUnitsPerCSSPixel()) / double(overrideDpr))));
++    } else {
++      *aPerDevPixel = presContext->AppUnitsPerDevPixel();
++    }
+   }
+   if (aPerCSSPixel) {
+     *aPerCSSPixel = AppUnitsPerCSSPixel();
+diff --git a/dom/canvas/ClientWebGLContext.cpp b/dom/canvas/ClientWebGLContext.cpp
+index 4c856ec12a..3d469c485b 100644
+--- a/dom/canvas/ClientWebGLContext.cpp
++++ b/dom/canvas/ClientWebGLContext.cpp
+@@ -2277,7 +2277,10 @@ void ClientWebGLContext::GetParameter(JSContext* cx, GLenum pname,
+   if (slot >= 0) {
+     auto& cached = mSpoofedParams[slot];
+     if (cached.kind == SpoofedParamKind::Unread) {
+-      const auto value = MaskConfig::GLParam(pname, mIsWebGL2);
++      const uint32_t ucid = GetUserContextId();
++      const auto value = dom::WebGLParamsManager::HasConfig(ucid)
++                             ? dom::WebGLParamsManager::GLParam(ucid, pname, mIsWebGL2)
++                             : MaskConfig::GLParam(pname, mIsWebGL2);
+       if (!value || std::holds_alternative<std::nullptr_t>(*value)) {
+         cached.kind = SpoofedParamKind::Real;
+       } else if (std::holds_alternative<int64_t>(*value)) {
+@@ -2345,9 +2348,13 @@ void ClientWebGLContext::GetParameter(JSContext* cx, GLenum pname,
+         payStockFetch();
+         retval.set(JS::BooleanValue(cached.value != 0));
+         return;
+-      case SpoofedParamKind::Other:
+-        data = MaskConfig::GLParam(pname, mIsWebGL2);
++      case SpoofedParamKind::Other: {
++        const uint32_t ucid = GetUserContextId();
++        data = dom::WebGLParamsManager::HasConfig(ucid)
++                   ? dom::WebGLParamsManager::GLParam(ucid, pname, mIsWebGL2)
++                   : MaskConfig::GLParam(pname, mIsWebGL2);
+         break;
++      }
+       default:
+         break;
+     }
+@@ -2483,21 +2490,31 @@ void ClientWebGLContext::GetParameter(JSContext* cx, GLenum pname,
+       retval.set(Create<dom::Float32Array>(cx, this, state.mDepthRange, rv));
+       return;
+ 
+-    case LOCAL_GL_ALIASED_POINT_SIZE_RANGE:
+-      retval.set(Create<dom::Float32Array>(
+-          cx, this,
+-          MaskConfig::MParamGL<std::array<float, 2UL>>(
+-              pname, limits.pointSizeRange, mIsWebGL2),
+-          rv));
++    case LOCAL_GL_ALIASED_POINT_SIZE_RANGE: {
++      const uint32_t ucid = GetUserContextId();
++      std::array<float, 2> arr = limits.pointSizeRange;
++      if (dom::WebGLParamsManager::HasConfig(ucid)) {
++        dom::WebGLParamsManager::GetFloat2Param(ucid, pname, mIsWebGL2, arr);
++      } else {
++        arr = MaskConfig::MParamGL<std::array<float, 2UL>>(
++            pname, limits.pointSizeRange, mIsWebGL2);
++      }
++      retval.set(Create<dom::Float32Array>(cx, this, arr, rv));
+       return;
++    }
+ 
+-    case LOCAL_GL_ALIASED_LINE_WIDTH_RANGE:
+-      retval.set(Create<dom::Float32Array>(
+-          cx, this,
+-          MaskConfig::MParamGL<std::array<float, 2UL>>(
+-              pname, limits.lineWidthRange, mIsWebGL2),
+-          rv));
++    case LOCAL_GL_ALIASED_LINE_WIDTH_RANGE: {
++      const uint32_t ucid = GetUserContextId();
++      std::array<float, 2> arr = limits.lineWidthRange;
++      if (dom::WebGLParamsManager::HasConfig(ucid)) {
++        dom::WebGLParamsManager::GetFloat2Param(ucid, pname, mIsWebGL2, arr);
++      } else {
++        arr = MaskConfig::MParamGL<std::array<float, 2UL>>(
++            pname, limits.lineWidthRange, mIsWebGL2);
++      }
++      retval.set(Create<dom::Float32Array>(cx, this, arr, rv));
+       return;
++    }
+ 
+     // 4 floats
+     case LOCAL_GL_COLOR_CLEAR_VALUE:
+@@ -2512,11 +2529,15 @@ void ClientWebGLContext::GetParameter(JSContext* cx, GLenum pname,
+     case LOCAL_GL_MAX_VIEWPORT_DIMS: {
+       auto maxViewportDim = BitwiseCast<int32_t>(limits.maxViewportDim);
+       const auto dims = std::array<int32_t, 2>{maxViewportDim, maxViewportDim};
+-      retval.set(Create<dom::Int32Array>(
+-          cx, this,
+-          MaskConfig::MParamGL<std::array<int32_t, 2UL>>(pname, dims,
+-                                                         mIsWebGL2),
+-          rv));
++      const uint32_t ucid = GetUserContextId();
++      std::array<int32_t, 2> arr = dims;
++      if (dom::WebGLParamsManager::HasConfig(ucid)) {
++        dom::WebGLParamsManager::GetInt2Param(ucid, pname, mIsWebGL2, arr);
++      } else {
++        arr = MaskConfig::MParamGL<std::array<int32_t, 2UL>>(pname, dims,
++                                                             mIsWebGL2);
++      }
++      retval.set(Create<dom::Int32Array>(cx, this, arr, rv));
+       return;
+     }
+ 
+@@ -3261,9 +3282,13 @@ ClientWebGLContext::GetShaderPrecisionFormat(const GLenum shadertype,
+     return nullptr;
+   }
+ 
+-  // Check for spoofed value
+-  if (auto value =
+-          MaskConfig::MShaderData(shadertype, precisiontype, mIsWebGL2)) {
++  // Check for spoofed value (per-context first, then launch config)
++  const uint32_t ucid = GetUserContextId();
++  if (auto value = dom::WebGLParamsManager::HasConfig(ucid)
++                       ? dom::WebGLParamsManager::MShaderData(
++                             ucid, shadertype, precisiontype, mIsWebGL2)
++                       : MaskConfig::MShaderData(shadertype, precisiontype,
++                                                 mIsWebGL2)) {
+     const auto& format = value.value();
+     const auto spoofed = webgl::ShaderPrecisionFormat{
+         static_cast<uint8_t>(format[0]),  // rangeMin
+@@ -6670,9 +6695,14 @@ bool ClientWebGLContext::IsSupported(const WebGLExtensionID ext,
+ 
+   if (!mSpoofedExtensionsRead) {
+     mSpoofedExtensionsRead = true;
+-    const std::vector<std::string> names =
+-        MaskConfig::GetStringList(mIsWebGL2 ? "webGl2:supportedExtensions"
+-                                            : "webGl:supportedExtensions");
++    const uint32_t ucid = GetUserContextId();
++    std::vector<std::string> names;
++    if (dom::WebGLParamsManager::HasConfig(ucid)) {
++      dom::WebGLParamsManager::GetSupportedExtensions(ucid, mIsWebGL2, names);
++    } else {
++      names = MaskConfig::GetStringList(mIsWebGL2 ? "webGl2:supportedExtensions"
++                                                  : "webGl:supportedExtensions");
++    }
+     if (!names.empty()) {
+       std::array<bool, size_t(WebGLExtensionID::Max)> listed{};
+       for (const auto i : MakeEnumeratedRange(WebGLExtensionID::Max)) {
+diff --git a/dom/ipc/RemoteType.cpp b/dom/ipc/RemoteType.cpp
+index 17500f1f11..bffdf004db 100644
+--- a/dom/ipc/RemoteType.cpp
++++ b/dom/ipc/RemoteType.cpp
+@@ -9,6 +9,7 @@
+ #include "mozilla/BasePrincipal.h"
+ #include "mozilla/NeverDestroyed.h"
+ #include "mozilla/NullPrincipal.h"
++#include "mozilla/Preferences.h"
+ #include "nsIURI.h"
+ #include "nsNetUtil.h"
+ #include "nsPrintfCString.h"
+@@ -29,7 +30,10 @@ const RemoteType& RemoteType::NotRemote() {
+ /* static */
+ RemoteType RemoteType::SharedWeb(const OriginAttributes& aAttrs) {
+   RemoteType type(Kind::WebContent);
+-  type.mUserContextId = aAttrs.mUserContextId;
++  if (!Preferences::GetBool("fission.camoufox.share_user_context_process",
++                            false)) {
++    type.mUserContextId = aAttrs.mUserContextId;
++  }
+   type.mPrivateBrowsingId = aAttrs.mPrivateBrowsingId;
+   type.mGeckoViewSessionContextId = aAttrs.mGeckoViewSessionContextId;
+   type.DebugAssertValidity();
+diff --git a/dom/media/MediaDevices.cpp b/dom/media/MediaDevices.cpp
+index 68c5a0d974..d932df5588 100644
+--- a/dom/media/MediaDevices.cpp
++++ b/dom/media/MediaDevices.cpp
+@@ -14,6 +14,7 @@
+ #include "mozilla/dom/Document.h"
+ #include "mozilla/dom/MediaDeviceInfo.h"
+ #include "mozilla/dom/MediaDevicesBinding.h"
++#include "mozilla/dom/RoverfoxStorageManager.h"
+ #include "mozilla/dom/MediaStreamBinding.h"
+ #include "mozilla/dom/MediaTrackSupportedConstraintsBinding.h"
+ #include "mozilla/dom/NavigatorBinding.h"
+@@ -213,7 +214,8 @@ void MediaDevices::MaybeResumeDeviceExposure() {
+   }
+   bool shouldResistFingerprinting =
+       window->AsGlobal()->ShouldResistFingerprinting(RFPTarget::MediaDevices);
+-  MediaManager::Get()->GetPhysicalDevices()->Then(
++  const uint32_t ucid = RoverfoxStorageManager::UserContextId(window);
++  MediaManager::Get()->GetPhysicalDevices(ucid)->Then(
+       GetCurrentSerialEventTarget(), __func__,
+       [self = RefPtr(this), this,
+        haveDeviceListChange = mHaveUnprocessedDeviceListChange,
+@@ -726,8 +728,11 @@ static RefPtr<AudioDeviceInfo> CopyWithNullDeviceId(
+ RefPtr<MediaDevices::SinkInfoPromise> MediaDevices::GetSinkDevice(
+     const nsString& aDeviceId) {
+   MOZ_ASSERT(NS_IsMainThread());
++  nsCOMPtr<nsPIDOMWindowInner> ownerWin = GetOwnerWindow();
++  const uint32_t ucid =
++      ownerWin ? RoverfoxStorageManager::UserContextId(ownerWin) : 0;
+   return MediaManager::Get()
+-      ->GetPhysicalDevices()
++      ->GetPhysicalDevices(ucid)
+       ->Then(
+           GetCurrentSerialEventTarget(), __func__,
+           [self = RefPtr(this), this,
+diff --git a/dom/media/MediaManager.cpp b/dom/media/MediaManager.cpp
+index 68d3b690c1..ec6d67a8ac 100644
+--- a/dom/media/MediaManager.cpp
++++ b/dom/media/MediaManager.cpp
+@@ -45,6 +45,7 @@
+ #include "mozilla/media/CamerasTypes.h"
+ #include "mozilla/media/MediaChild.h"
+ #include "MaskConfig.hpp"
++#include "mozilla/dom/RoverfoxStorageManager.h"
+ #include "mozilla/media/MediaTaskUtils.h"
+ #include "nsAppDirectoryServiceDefs.h"
+ #include "nsArray.h"
+@@ -2385,7 +2386,8 @@ MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
+     // Camoufox: a page's own getUserMedia({fake: true}) gets stock's generic
+     // fake devices, never the identity's.
+     fakeBackend = new MediaEngineFake(
+-        !aParams.mFlags.contains(EnumerationFlag::ForceFakes));
++        !aParams.mFlags.contains(EnumerationFlag::ForceFakes),
++        aParams.mUserContextId);
+   }
+   if (aParams.RealDeviceRequested()) {
+     MediaManager* manager = MediaManager::GetIfExists();
+@@ -2428,9 +2430,10 @@ MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
+     MediaDeviceSet outputs;
+     // Camoufox: the identity's speakers come from the fake engine too.
+     RefPtr<MediaEngine> speakerBackend = realBackend;
+-    if (MaskConfig::GetBool("mediaDevices:enabled")) {
++    if (MaskConfig::GetBool("mediaDevices:enabled") ||
++        MediaEngineFake::HasContextDevices(aParams.mUserContextId)) {
+       if (!fakeBackend) {
+-        fakeBackend = new MediaEngineFake();
++        fakeBackend = new MediaEngineFake(true, aParams.mUserContextId);
+       }
+       speakerBackend = fakeBackend;
+     }
+@@ -2477,8 +2480,33 @@ MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
+   return devices;
+ }
+ 
+-RefPtr<ConstDeviceSetPromise> MediaManager::GetPhysicalDevices() {
++RefPtr<ConstDeviceSetPromise> MediaManager::GetPhysicalDevices(
++    uint32_t aUserContextId) {
+   MOZ_ASSERT(NS_IsMainThread());
++  if (MediaEngineFake::HasContextDevices(aUserContextId)) {
++    EnumerationParams params = CreateEnumerationParams(
++        MediaSourceEnum::Camera, MediaSourceEnum::Microphone,
++        EnumerationFlag::EnumerateAudioOutputs);
++    params.mUserContextId = aUserContextId;
++    if (params.mVideo && params.mVideo->mInputType == MediaSourceEnum::Camera) {
++      params.mVideo->mType = DeviceType::Fake;
++    }
++    if (params.mAudio &&
++        params.mAudio->mInputType == MediaSourceEnum::Microphone) {
++      params.mAudio->mType = DeviceType::Fake;
++    }
++    return MaybeRequestPermissionAndEnumerateRawDevices(std::move(params))
++        ->Then(
++            GetCurrentSerialEventTarget(), __func__,
++            [](RefPtr<MediaDeviceSetRefCnt> aDevices) {
++              return ConstDeviceSetPromise::CreateAndResolve(
++                  std::move(aDevices), __func__);
++            },
++            [](RefPtr<MediaMgrError>&& aReason) {
++              return ConstDeviceSetPromise::CreateAndReject(
++                  std::move(aReason), __func__);
++            });
++  }
+   if (mPhysicalDevices) {
+     return ConstDeviceSetPromise::CreateAndResolve(mPhysicalDevices, __func__);
+   }
+@@ -3522,6 +3550,17 @@ RefPtr<LocalDeviceSetPromise> MediaManager::EnumerateDevicesImpl(
+     nsPIDOMWindowInner* aWindow, EnumerationParams aParams) {
+   MOZ_ASSERT(NS_IsMainThread());
+ 
++  aParams.mUserContextId = dom::RoverfoxStorageManager::UserContextId(aWindow);
++  if (MediaEngineFake::HasContextDevices(aParams.mUserContextId)) {
++    if (aParams.mVideo && aParams.mVideo->mInputType == MediaSourceEnum::Camera) {
++      aParams.mVideo->mType = DeviceType::Fake;
++    }
++    if (aParams.mAudio &&
++        aParams.mAudio->mInputType == MediaSourceEnum::Microphone) {
++      aParams.mAudio->mType = DeviceType::Fake;
++    }
++  }
++
+   uint64_t windowId = aWindow->WindowID();
+   LOG("{}: windowId={}, aVideoInputType={}, aAudioInputType={}", __func__,
+       windowId, static_cast<uint8_t>(aParams.VideoInputType()),
+diff --git a/dom/media/MediaManager.h b/dom/media/MediaManager.h
+index 8f6b3f363d..ab4ecc7f93 100644
+--- a/dom/media/MediaManager.h
++++ b/dom/media/MediaManager.h
+@@ -305,7 +305,7 @@ class MediaManager final : public nsIMediaManagerService,
+   // Return the list of microphone, camera, and speaker devices.
+   // MediaDeviceSets provided on promise resolution are shared between
+   // callers and so cannot be modified.
+-  RefPtr<ConstDeviceSetPromise> GetPhysicalDevices();
++  RefPtr<ConstDeviceSetPromise> GetPhysicalDevices(uint32_t aUserContextId = 0);
+ 
+   void OnNavigation(uint64_t aWindowID);
+   void OnCameraMute(bool aMute);
+@@ -377,6 +377,7 @@ class MediaManager final : public nsIMediaManagerService,
+     EnumerationFlags mFlags;
+     Maybe<VideoDeviceEnumerationParams> mVideo;
+     Maybe<DeviceEnumerationParams> mAudio;
++    uint32_t mUserContextId = 0;
+   };
+ 
+   static EnumerationParams CreateEnumerationParams(
+diff --git a/dom/media/webaudio/AudioContext.cpp b/dom/media/webaudio/AudioContext.cpp
+index 87f7f93823..32522f12b9 100644
+--- a/dom/media/webaudio/AudioContext.cpp
++++ b/dom/media/webaudio/AudioContext.cpp
+@@ -5,6 +5,7 @@
+ #include "AudioContext.h"
+ 
+ #include "MaskConfig.hpp"
++#include "mozilla/dom/RoverfoxStorageManager.h"
+ #include "AudioBuffer.h"
+ #include "AudioBufferSourceNode.h"
+ #include "AudioChannelService.h"
+@@ -143,14 +144,23 @@ NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(AudioContext)
+   NS_INTERFACE_MAP_ENTRY(nsIMemoryReporter)
+ NS_INTERFACE_MAP_END_INHERITING(DOMEventTargetHelper)
+ 
+-static float GetSampleRateForAudioContext(bool aIsOffline, float aSampleRate,
++static float GetSampleRateForAudioContext(nsPIDOMWindowInner* aWindow,
++                                          bool aIsOffline, float aSampleRate,
+                                           bool aShouldResistFingerprinting) {
+   if (aIsOffline || aSampleRate != 0.0) {
+     return aSampleRate;
+-  } else {
+-    return static_cast<float>(
+-        CubebUtils::PreferredSampleRate(aShouldResistFingerprinting));
+   }
++  if (aWindow) {
++    const uint32_t ucid = RoverfoxStorageManager::UserContextId(aWindow);
++    uint32_t ctxSR = 0;
++    if (ucid != 0 &&
++        RoverfoxStorageManager::GetUint("audio_sr_", ucid, ctxSR) &&
++        ctxSR > 0) {
++      return static_cast<float>(ctxSR);
++    }
++  }
++  return static_cast<float>(
++      CubebUtils::PreferredSampleRate(aShouldResistFingerprinting));
+ }
+ 
+ AudioContext::AudioContext(nsPIDOMWindowInner* aWindow, bool aIsOffline,
+@@ -159,7 +169,7 @@ AudioContext::AudioContext(nsPIDOMWindowInner* aWindow, bool aIsOffline,
+     : DOMEventTargetHelper(aWindow),
+       mId(gAudioContextId++),
+       mSampleRate(GetSampleRateForAudioContext(
+-          aIsOffline, aSampleRate,
++          aWindow, aIsOffline, aSampleRate,
+           aWindow->AsGlobal()->ShouldResistFingerprinting(
+               RFPTarget::AudioSampleRate))),
+       mAudioContextState(AudioContextState::Suspended),
+@@ -562,6 +572,18 @@ double AudioContext::OutputLatency() {
+   }
+   // When reduceFingerprinting is enabled, return a latency figure that is
+   // fixed, but plausible for the platform.
++  if (nsPIDOMWindowInner* win = GetOwnerWindow()) {
++    const uint32_t ucid = RoverfoxStorageManager::UserContextId(win);
++    nsAutoString rawLat;
++    if (ucid != 0 &&
++        RoverfoxStorageManager::GetString("audio_lat_", ucid, rawLat)) {
++      nsresult rv;
++      double val = rawLat.ToDouble(&rv);
++      if (NS_SUCCEEDED(rv)) {
++        return val;
++      }
++    }
++  }
+   if (auto value = MaskConfig::GetDouble("AudioContext:outputLatency"))
+     return value.value();
+   double latency_s = 0.0;
+@@ -719,6 +741,17 @@ void AudioContext::UnregisterActiveNode(AudioNode* aNode) {
+ uint32_t AudioContext::MaxChannelCount() const {
+   // Camoufox: the identity's count is the output device's. An offline context
+   // has no device: its destination takes the channel count it was made with.
++  if (!mIsOffline) {
++    if (nsPIDOMWindowInner* win = GetOwnerWindow()) {
++      const uint32_t ucid = RoverfoxStorageManager::UserContextId(win);
++      uint32_t ctxCh = 0;
++      if (ucid != 0 &&
++          RoverfoxStorageManager::GetUint("audio_ch_", ucid, ctxCh) &&
++          ctxCh > 0) {
++        return ctxCh;
++      }
++    }
++  }
+   if (auto value = MaskConfig::GetUint32("AudioContext:maxChannelCount");
+       value && !mIsOffline)
+     return value.value();
+diff --git a/dom/media/webrtc/MediaEngineFake.cpp b/dom/media/webrtc/MediaEngineFake.cpp
+index eefae5bfb6..bb9e92c9ce 100644
+--- a/dom/media/webrtc/MediaEngineFake.cpp
++++ b/dom/media/webrtc/MediaEngineFake.cpp
+@@ -5,6 +5,7 @@
+ #include "MediaEngineFake.h"
+ 
+ #include "MaskConfig.hpp"
++#include "mozilla/dom/RoverfoxStorageManager.h"
+ #include "AudioDeviceInfo.h"
+ 
+ #include "AudioSegment.h"
+@@ -583,11 +584,23 @@ void AudioSourcePullListener::NotifyPull(MediaTrackGraph* aGraph,
+   mTrack->AppendData(&segment);
+ }
+ 
+-MediaEngineFake::MediaEngineFake(bool aIdentityDevices)
+-    : mIdentityDevices(aIdentityDevices) {}
++MediaEngineFake::MediaEngineFake(bool aIdentityDevices,
++                                 uint32_t aUserContextId)
++    : mIdentityDevices(aIdentityDevices), mUserContextId(aUserContextId) {}
++
++/* static */ bool MediaEngineFake::HasContextDevices(uint32_t aUserContextId) {
++  if (aUserContextId == 0) {
++    return false;
++  }
++  nsAutoString raw;
++  return dom::RoverfoxStorageManager::GetString("mdev_cfg_", aUserContextId,
++                                                raw);
++}
+ 
+ bool MediaEngineFake::ServesIdentityDevices() const {
+-  return mIdentityDevices && MaskConfig::GetBool("mediaDevices:enabled");
++  return mIdentityDevices &&
++         (HasContextDevices(mUserContextId) ||
++          MaskConfig::GetBool("mediaDevices:enabled"));
+ }
+ MediaEngineFake::~MediaEngineFake() = default;
+ 
+@@ -616,11 +629,47 @@ void MediaEngineFake::EnumerateDevices(
+       id.AppendPrintf("camou-%s-%u", kind, i);
+       return id;
+     };
++    nlohmann::json ctxCfg;
++    bool hasCtxCfg = false;
++    if (mUserContextId != 0) {
++      nsAutoString raw;
++      if (dom::RoverfoxStorageManager::GetString("mdev_cfg_", mUserContextId,
++                                                 raw)) {
++        auto parsed = nlohmann::json::parse(
++            NS_ConvertUTF16toUTF8(raw).get(), nullptr, false);
++        if (parsed.is_object()) {
++          ctxCfg = std::move(parsed);
++          hasCtxCfg = true;
++        }
++      }
++    }
++    auto ctxCount = [&](const char* k, const char* fallbackKey) -> uint32_t {
++      if (hasCtxCfg && ctxCfg.contains(k) && ctxCfg[k].is_number_unsigned()) {
++        return ctxCfg[k].get<uint32_t>();
++      }
++      if (hasCtxCfg && ctxCfg.contains(k) && ctxCfg[k].is_number_integer()) {
++        int64_t v = ctxCfg[k].get<int64_t>();
++        return v > 0 ? static_cast<uint32_t>(v) : 0;
++      }
++      return MaskConfig::GetUint32(fallbackKey).value_or(1);
++    };
++    auto ctxList = [&](const char* k,
++                       const char* fallbackKey) -> std::vector<std::string> {
++      if (hasCtxCfg) {
++        std::vector<std::string> out;
++        if (ctxCfg.contains(k) && ctxCfg[k].is_array()) {
++          for (const auto& el : ctxCfg[k]) {
++            if (el.is_string()) out.push_back(el.get<std::string>());
++          }
++        }
++        return out;
++      }
++      return MaskConfig::GetStringList(fallbackKey);
++    };
+     if (aMediaSink == MediaSinkEnum::Speaker) {
+-      const uint32_t n =
+-          MaskConfig::GetUint32("mediaDevices:speakers").value_or(1);
+-      const auto labels = MaskConfig::GetStringList("mediaDevices:speakerLabels");
+-      const auto groups = MaskConfig::GetStringList("mediaDevices:speakerGroups");
++      const uint32_t n = ctxCount("speakers", "mediaDevices:speakers");
++      const auto labels = ctxList("speakerLabels", "mediaDevices:speakerLabels");
++      const auto groups = ctxList("speakerGroups", "mediaDevices:speakerGroups");
+       for (uint32_t i = 0; i < n; ++i) {
+         RefPtr info = new AudioDeviceInfo(
+             nullptr, pick(labels, i, u""_ns),
+@@ -633,10 +682,9 @@ void MediaEngineFake::EnumerateDevices(
+       return;
+     }
+     if (aMediaSource == MediaSourceEnum::Camera) {
+-      const uint32_t n =
+-          MaskConfig::GetUint32("mediaDevices:webcams").value_or(1);
+-      const auto labels = MaskConfig::GetStringList("mediaDevices:webcamLabels");
+-      const auto groups = MaskConfig::GetStringList("mediaDevices:webcamGroups");
++      const uint32_t n = ctxCount("webcams", "mediaDevices:webcams");
++      const auto labels = ctxList("webcamLabels", "mediaDevices:webcamLabels");
++      const auto groups = ctxList("webcamGroups", "mediaDevices:webcamGroups");
+       for (uint32_t i = 0; i < n; ++i) {
+         aDevices->EmplaceBack(new MediaDevice(
+             this, aMediaSource, pick(labels, i, FakeVideoName()),
+@@ -646,12 +694,11 @@ void MediaEngineFake::EnumerateDevices(
+       return;
+     }
+     if (aMediaSource == MediaSourceEnum::Microphone) {
+-      const uint32_t n =
+-          MaskConfig::GetUint32("mediaDevices:micros").value_or(1);
++      const uint32_t n = ctxCount("micros", "mediaDevices:micros");
+       const auto labels =
+-          MaskConfig::GetStringList("mediaDevices:microphoneLabels");
++          ctxList("microphoneLabels", "mediaDevices:microphoneLabels");
+       const auto groups =
+-          MaskConfig::GetStringList("mediaDevices:microphoneGroups");
++          ctxList("microphoneGroups", "mediaDevices:microphoneGroups");
+       for (uint32_t i = 0; i < n; ++i) {
+         aDevices->EmplaceBack(new MediaDevice(
+             this, aMediaSource, pick(labels, i, u"Default Audio Device"_ns),
+diff --git a/dom/media/webrtc/MediaEngineFake.h b/dom/media/webrtc/MediaEngineFake.h
+index 0bcfe65c0c..8d1fbbdcf3 100644
+--- a/dom/media/webrtc/MediaEngineFake.h
++++ b/dom/media/webrtc/MediaEngineFake.h
+@@ -19,11 +19,13 @@ class MediaEngineFake : public MediaEngine {
+   // Camoufox: aIdentityDevices -- enumerate the identity's devices
+   // (mediaDevices:*) when they are enabled. False for a page's own
+   // getUserMedia({fake: true}), which gets stock's generic fake devices.
+-  explicit MediaEngineFake(bool aIdentityDevices = true);
++  explicit MediaEngineFake(bool aIdentityDevices = true,
++                           uint32_t aUserContextId = 0);
+ 
+   // Camoufox: whether this engine serves the identity's devices, which stand in
+   // for real hardware (they prompt, count as capturing and expose labels).
+   bool ServesIdentityDevices() const;
++  static bool HasContextDevices(uint32_t aUserContextId);
+ 
+   void EnumerateDevices(dom::MediaSourceEnum, MediaSinkEnum,
+                         nsTArray<RefPtr<MediaDevice>>*) override;
+@@ -42,6 +44,7 @@ class MediaEngineFake : public MediaEngine {
+   ~MediaEngineFake();
+   MediaEventProducer<void> mDeviceListChangeEvent;
+   const bool mIdentityDevices;
++  const uint32_t mUserContextId = 0;
+ };
+ 
+ }  // namespace mozilla
+diff --git a/dom/media/webspeech/synth/SpeechSynthesis.cpp b/dom/media/webspeech/synth/SpeechSynthesis.cpp
+index a1be17eaae..ecb3d65402 100644
+--- a/dom/media/webspeech/synth/SpeechSynthesis.cpp
++++ b/dom/media/webspeech/synth/SpeechSynthesis.cpp
+@@ -251,13 +251,36 @@ void SpeechSynthesis::GetVoices(
+     return;
+   }
+ 
++  nsISupports* voiceParent = NS_ISUPPORTS_CAST(nsIObserver*, this);
++  nsTArray<mozilla::dom::SpeechVoiceEntry> ctxVoices;
++  if (speechVoiceCtxId != 0 &&
++      mozilla::dom::SpeechVoicesManager::GetVoiceEntries(speechVoiceCtxId,
++                                                         ctxVoices)) {
++    for (const auto& entry : ctxVoices) {
++      SpeechSynthesisVoice* voice = mVoiceCache.GetWeak(entry.mUri);
++      if (!voice || !voice->mHasOverride || voice->mName != entry.mName ||
++          voice->mLang != entry.mLang ||
++          voice->mIsLocalService != entry.mIsLocalService ||
++          voice->mIsDefault != entry.mIsDefault) {
++        voice = new SpeechSynthesisVoice(voiceParent, entry.mUri, entry.mName,
++                                         entry.mLang, entry.mIsLocalService,
++                                         entry.mIsDefault);
++      }
++      aResult.AppendElement(voice);
++    }
++    mVoiceCache.Clear();
++    for (uint32_t i = 0; i < aResult.Length(); i++) {
++      SpeechSynthesisVoice* voice = aResult[i];
++      mVoiceCache.InsertOrUpdate(voice->mUri, RefPtr{voice});
++    }
++    return;
++  }
++
+   nsresult rv = nsSynthVoiceRegistry::GetInstance()->GetVoiceCount(&voiceCount);
+   if (NS_WARN_IF(NS_FAILED(rv))) {
+     return;
+   }
+ 
+-  nsISupports* voiceParent = NS_ISUPPORTS_CAST(nsIObserver*, this);
+-
+   for (uint32_t i = 0; i < voiceCount; i++) {
+     nsAutoString uri;
+     rv = nsSynthVoiceRegistry::GetInstance()->GetVoice(i, uri);
+diff --git a/dom/media/webspeech/synth/SpeechSynthesisVoice.cpp b/dom/media/webspeech/synth/SpeechSynthesisVoice.cpp
+index c5aefb69c9..ac3dd60cab 100644
+--- a/dom/media/webspeech/synth/SpeechSynthesisVoice.cpp
++++ b/dom/media/webspeech/synth/SpeechSynthesisVoice.cpp
+@@ -20,6 +20,20 @@ SpeechSynthesisVoice::SpeechSynthesisVoice(nsISupports* aParent,
+                                            const nsAString& aUri)
+     : mParent(aParent), mUri(aUri) {}
+ 
++SpeechSynthesisVoice::SpeechSynthesisVoice(nsISupports* aParent,
++                                           const nsAString& aUri,
++                                           const nsAString& aName,
++                                           const nsAString& aLang,
++                                           bool aIsLocalService,
++                                           bool aIsDefault)
++    : mParent(aParent),
++      mUri(aUri),
++      mHasOverride(true),
++      mName(aName),
++      mLang(aLang),
++      mIsLocalService(aIsLocalService),
++      mIsDefault(aIsDefault) {}
++
+ SpeechSynthesisVoice::~SpeechSynthesisVoice() = default;
+ 
+ JSObject* SpeechSynthesisVoice::WrapObject(JSContext* aCx,
+@@ -34,6 +48,10 @@ void SpeechSynthesisVoice::GetVoiceURI(nsString& aRetval) const {
+ }
+ 
+ void SpeechSynthesisVoice::GetName(nsString& aRetval) const {
++  if (mHasOverride) {
++    aRetval = mName;
++    return;
++  }
+   DebugOnly<nsresult> rv =
+       nsSynthVoiceRegistry::GetInstance()->GetVoiceName(mUri, aRetval);
+   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+@@ -41,6 +59,10 @@ void SpeechSynthesisVoice::GetName(nsString& aRetval) const {
+ }
+ 
+ void SpeechSynthesisVoice::GetLang(nsString& aRetval) const {
++  if (mHasOverride) {
++    aRetval = mLang;
++    return;
++  }
+   DebugOnly<nsresult> rv =
+       nsSynthVoiceRegistry::GetInstance()->GetVoiceLang(mUri, aRetval);
+   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+@@ -48,6 +70,9 @@ void SpeechSynthesisVoice::GetLang(nsString& aRetval) const {
+ }
+ 
+ bool SpeechSynthesisVoice::LocalService() const {
++  if (mHasOverride) {
++    return mIsLocalService;
++  }
+   bool isLocal;
+   DebugOnly<nsresult> rv =
+       nsSynthVoiceRegistry::GetInstance()->IsLocalVoice(mUri, &isLocal);
+@@ -58,6 +83,9 @@ bool SpeechSynthesisVoice::LocalService() const {
+ }
+ 
+ bool SpeechSynthesisVoice::Default() const {
++  if (mHasOverride) {
++    return mIsDefault;
++  }
+   bool isDefault;
+   DebugOnly<nsresult> rv =
+       nsSynthVoiceRegistry::GetInstance()->IsDefaultVoice(mUri, &isDefault);
+diff --git a/dom/media/webspeech/synth/SpeechSynthesisVoice.h b/dom/media/webspeech/synth/SpeechSynthesisVoice.h
+index c31990f469..1ec3e487c5 100644
+--- a/dom/media/webspeech/synth/SpeechSynthesisVoice.h
++++ b/dom/media/webspeech/synth/SpeechSynthesisVoice.h
+@@ -21,6 +21,9 @@ class SpeechSynthesisVoice final : public nsISupports, public nsWrapperCache {
+ 
+  public:
+   SpeechSynthesisVoice(nsISupports* aParent, const nsAString& aUri);
++  SpeechSynthesisVoice(nsISupports* aParent, const nsAString& aUri,
++                       const nsAString& aName, const nsAString& aLang,
++                       bool aIsLocalService, bool aIsDefault);
+ 
+   NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
+   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(SpeechSynthesisVoice)
+@@ -46,6 +49,11 @@ class SpeechSynthesisVoice final : public nsISupports, public nsWrapperCache {
+   nsCOMPtr<nsISupports> mParent;
+ 
+   nsString mUri;
++  bool mHasOverride = false;
++  nsString mName;
++  nsString mLang;
++  bool mIsLocalService = true;
++  bool mIsDefault = false;
+ };
+ 
+ }  // namespace mozilla::dom
+diff --git a/dom/quota/ActorsParent.cpp b/dom/quota/ActorsParent.cpp
+index 4d81e947cd..3ec9a4e16c 100644
+--- a/dom/quota/ActorsParent.cpp
++++ b/dom/quota/ActorsParent.cpp
+@@ -7198,7 +7198,8 @@ QuotaManager::EnsureTemporaryOriginIsInitializedInternal(
+ 
+         AddTemporaryOrigin(metadata);
+ 
+-        QM_TRY(MOZ_TO_RESULT(InitializeOrigin(directory, metadata)));
++        QM_TRY(MOZ_TO_RESULT(
++            InitializeOrigin(directory, metadata, /* aForGroup */ true)));
+       } else {
+         InitQuotaForOrigin(fullOriginMetadata, /* aDirectoryExists */ false);
+       }
+@@ -7225,7 +7226,26 @@ QuotaManager::EnsureTemporaryOriginIsInitializedInternal(
+       QM_TRY_INSPECT(const auto& metadata,
+                      LoadFullOriginMetadataWithRestore(directory));
+ 
+-      QM_TRY(MOZ_TO_RESULT(InitializeOrigin(directory, metadata)));
++      bool alreadyTracked = false;
++      {
++        auto ioThreadData = mIOThreadAccessible.Access();
++        if (const auto* arr =
++                ioThreadData->mAllTemporaryOrigins.Lookup(metadata.mGroup)
++                    .DataPtrOrNull()) {
++          alreadyTracked = arr->Contains(
++              metadata, [](const auto& aLeft, const auto& aRight) {
++                if (aLeft.mPersistenceType == aRight.mPersistenceType) {
++                  return Compare(aLeft.mOrigin, aRight.mOrigin);
++                }
++                return aLeft.mPersistenceType > aRight.mPersistenceType ? 1 : -1;
++              });
++        }
++      }
++      if (!alreadyTracked) {
++        AddTemporaryOrigin(metadata);
++      }
++      QM_TRY(MOZ_TO_RESULT(
++          InitializeOrigin(directory, metadata, /* aForGroup */ true)));
+     }
+ 
+     // TODO: If the metadata file exists and we didn't call
+diff --git a/dom/workers/WorkerNavigator.cpp b/dom/workers/WorkerNavigator.cpp
+index 432152fb2f..e764711066 100644
+--- a/dom/workers/WorkerNavigator.cpp
++++ b/dom/workers/WorkerNavigator.cpp
+@@ -72,8 +72,34 @@ already_AddRefed<WorkerNavigator> WorkerNavigator::Create(bool aOnLine) {
+       rts->GetNavigatorProperties();
+ 
+   WorkerPrivate* workerPrivate = GetCurrentThreadWorkerPrivate();
+-  if (workerPrivate && !workerPrivate->GetLanguageOverride().IsEmpty()) {
+-    properties.mLanguages = workerPrivate->GetLanguageOverride().Clone();
++  if (workerPrivate) {
++    const uint32_t ucid = workerPrivate->GetOriginAttributes().mUserContextId;
++    nsAutoString storedLangs;
++    if (ucid != 0 &&
++        mozilla::dom::NavigatorManager::GetLanguages(ucid, storedLangs)) {
++      nsTArray<nsString> parsed;
++      nsAutoString rem(storedLangs);
++      while (!rem.IsEmpty()) {
++        int32_t comma = rem.FindChar(',');
++        nsAutoString tok;
++        if (comma >= 0) {
++          tok = Substring(rem, 0, comma);
++          rem.Cut(0, comma + 1);
++        } else {
++          tok = rem;
++          rem.Truncate();
++        }
++        tok.Trim(" \t");
++        if (!tok.IsEmpty()) {
++          parsed.AppendElement(tok);
++        }
++      }
++      if (!parsed.IsEmpty()) {
++        properties.mLanguages = std::move(parsed);
++      }
++    } else if (!workerPrivate->GetLanguageOverride().IsEmpty()) {
++      properties.mLanguages = workerPrivate->GetLanguageOverride().Clone();
++    }
+   }
+ 
+   RefPtr<WorkerNavigator> navigator = new WorkerNavigator(properties, aOnLine);
+diff --git a/dom/workers/WorkerPrivate.cpp b/dom/workers/WorkerPrivate.cpp
+index f2c6e45839..e5fbf86051 100644
+--- a/dom/workers/WorkerPrivate.cpp
++++ b/dom/workers/WorkerPrivate.cpp
+@@ -22,7 +22,9 @@
+ #include "js/CompilationAndEvaluation.h"
+ #include "js/ContextOptions.h"
+ #include "js/Date.h"
++#include "NavigatorManager.h"
+ #include "TimezoneManager.h"
++#include "js/RealmOptions.h"
+ #include "js/Exception.h"
+ #include "js/LocaleSensitive.h"
+ #include "js/MemoryMetrics.h"
+@@ -6777,6 +6779,15 @@ WorkerGlobalScope* WorkerPrivate::GetOrCreateGlobalScope(JSContext* aCx) {
+       NS_LossyConvertUTF16toASCII tzASCII(tz);
+       JS::SetRealmTimeZoneOverride(aCx, tzASCII.get());
+     }
++    nsAutoString ctxLocale;
++    if (ucid != 0 &&
++        mozilla::dom::NavigatorManager::GetLocale(ucid, ctxLocale) &&
++        !ctxLocale.IsEmpty()) {
++      if (JS::Realm* realm = JS::GetObjectRealmOrNull(global)) {
++        NS_LossyConvertUTF16toASCII locASCII(ctxLocale);
++        JS::SetRealmLocaleOverride(realm, locASCII.get());
++      }
++    }
+   }
+ 
+   JS_FireOnNewGlobalObject(aCx, global);
+diff --git a/gfx/thebes/gfxPlatformFontList.cpp b/gfx/thebes/gfxPlatformFontList.cpp
+index 8a912c5f45..189a4ad2f8 100644
+--- a/gfx/thebes/gfxPlatformFontList.cpp
++++ b/gfx/thebes/gfxPlatformFontList.cpp
+@@ -30,6 +30,7 @@
+ #include "mozilla/dom/ContentProcessMessageManager.h"
+ #include "mozilla/dom/Document.h"
+ #include "mozilla/dom/FontListManager.h"
++#include "mozilla/dom/RoverfoxStorageManager.h"
+ #include "mozilla/dom/NavigatorManager.h"
+ #include "mozilla/gfx/2D.h"
+ #include "mozilla/gfx/Logging.h"
+@@ -900,17 +901,34 @@ void gfxPlatformFontList::GenerateFontListKey(nsACString& aKeyName) {
+   ToLowerCase(aKeyName);
+ }
+ 
++static uint32_t FontListContextId(FontVisibilityProvider* aProvider) {
++  if (aProvider && aProvider->IsChrome()) {
++    return 0;
++  }
++  if (aProvider) {
++    if (const mozilla::dom::Document* doc = aProvider->GetDocument()) {
++      if (uint32_t ucid =
++              mozilla::dom::RoverfoxStorageManager::UserContextId(doc)) {
++        return ucid;
++      }
++    }
++  }
++  return mozilla::dom::FontListManager::GetCurrentContext();
++}
++
+ /* static */
+ bool gfxPlatformFontList::MaskedFontListAppliesTo(
+     FontVisibilityProvider* aFontVisibilityProvider) {
++  if (aFontVisibilityProvider && aFontVisibilityProvider->IsChrome()) {
++    return false;
++  }
++  if (uint32_t ucid = FontListContextId(aFontVisibilityProvider);
++      ucid != 0 && mozilla::dom::FontListManager::HasFontList(ucid)) {
++    return true;
++  }
+   if (!MaskConfig::HasFontAllowlist()) {
+     return false;
+   }
+-  // Chrome documents are not inspectable by the page and they need the host's
+-  // real UI fonts -- on Windows the titlebar buttons are Segoe Fluent Icons
+-  // glyphs and the toolbar is Segoe UI -- so they are exempt. A null provider
+-  // is an internal lookup with no document behind it, which upstream likewise
+-  // treats as fully privileged.
+   return aFontVisibilityProvider && !aFontVisibilityProvider->IsChrome();
+ }
+ 
+@@ -918,6 +936,13 @@ bool gfxPlatformFontList::MaskedFontListAppliesTo(
+ bool gfxPlatformFontList::MaskedFontListBlocks(
+     FontVisibilityProvider* aFontVisibilityProvider,
+     const nsACString& aLowercaseFamily) {
++  if (aFontVisibilityProvider && aFontVisibilityProvider->IsChrome()) {
++    return false;
++  }
++  if (uint32_t ucid = FontListContextId(aFontVisibilityProvider);
++      ucid != 0 && mozilla::dom::FontListManager::HasFontList(ucid)) {
++    return !mozilla::dom::FontListManager::IsFontAllowed(ucid, aLowercaseFamily);
++  }
+   return MaskedFontListAppliesTo(aFontVisibilityProvider) &&
+          !MaskConfig::IsFontAllowed(std::string_view(
+              aLowercaseFamily.BeginReading(), aLowercaseFamily.Length()));
+diff --git a/layout/style/nsMediaFeatures.cpp b/layout/style/nsMediaFeatures.cpp
+index 2e13abf54a..8c5703eec3 100644
+--- a/layout/style/nsMediaFeatures.cpp
++++ b/layout/style/nsMediaFeatures.cpp
+@@ -5,6 +5,7 @@
+ /* the features that media queries can test */
+ 
+ #include "MaskConfig.hpp"
++#include "mozilla/dom/RoverfoxStorageManager.h"
+ #include "PreferenceSheet.h"
+ #include "mozilla/GeckoBindings.h"
+ #include "mozilla/LookAndFeel.h"
+@@ -258,6 +259,17 @@ float Gecko_MediaFeatures_GetResolution(const Document* aDocument) {
+   if (pc->GetOverrideDPPX() > 0.) {
+     return pc->GetOverrideDPPX();
+   }
++  {
++    double ctxDpr = 0.0;
++    if (ScreenDimensionManager::GetDevicePixelRatio(
++            RoverfoxStorageManager::UserContextId(aDocument), ctxDpr)) {
++      const int32_t unzoomed =
++          std::max(1, NSToIntRound(float(AppUnitsPerCSSPixel() / ctxDpr)));
++      return float(double(AppUnitsPerCSSPixel()) /
++                   double(nsDeviceContext::ApplyFullZoomToAPD(
++                       unzoomed, pc->GetFullZoom())));
++    }
++  }
+ 
+   if (aDocument->ShouldResistFingerprinting(RFPTarget::CSSResolution)) {
+     return float(nsRFPService::GetDevicePixelRatioAtZoom(pc->GetFullZoom()));
+@@ -482,8 +494,16 @@ static PointerCapabilities GetPointerCapabilities(const Document* aDocument,
+   // with `(pointer: coarse)` would claim a phone, while the accompanying
+   // desktop UA said otherwise.
+   if (aID == LookAndFeel::IntID::AllPointerCapabilities) {
+-    if (auto maxTouchPoints =
+-            MaskConfig::GetUint32("navigator.maxTouchPoints")) {
++    const uint32_t ucid =
++        mozilla::dom::RoverfoxStorageManager::UserContextId(aDocument);
++    uint32_t ctxTouchPoints = 0;
++    if (mozilla::dom::RoverfoxStorageManager::GetUint("nav_mtp_", ucid,
++                                                      ctxTouchPoints)) {
++      if (ctxTouchPoints > 0) {
++        capabilities |= PointerCapabilities::Coarse;
++      }
++    } else if (auto maxTouchPoints =
++                   MaskConfig::GetUint32("navigator.maxTouchPoints")) {
+       if (maxTouchPoints.value() > 0) {
+         capabilities |= PointerCapabilities::Coarse;
+       }
+diff --git a/modules/libpref/Preferences.cpp b/modules/libpref/Preferences.cpp
+index 6f30f179c4..7a7f7807f8 100644
+--- a/modules/libpref/Preferences.cpp
++++ b/modules/libpref/Preferences.cpp
+@@ -859,6 +859,10 @@ class Pref {
+       return true;
+     }
+ 
++    if (strncmp(Name(), "roverfox.s.", 11) == 0) {
++      return true;
++    }
++
+     if (mHasDefaultValue &&
+         strlen(mDefaultValue.mStringVal) > MAX_ADVISABLE_PREF_LENGTH) {
+       return false;
+diff --git a/modules/libpref/init/StaticPrefList.yaml b/modules/libpref/init/StaticPrefList.yaml
+index 63e457eb91..7040d426e1 100644
+--- a/modules/libpref/init/StaticPrefList.yaml
++++ b/modules/libpref/init/StaticPrefList.yaml
+@@ -10829,6 +10829,24 @@
+ 
+ # Whether to enable CSS tree-counting functions (sibling-index(), sibling-count()).
+ # https://drafts.csswg.org/css-values-5/#tree-counting
++# Camoufox: skip headless display list / WebRender painting while keeping real-time rAF
++- name: layout.camoufox.skip_paint
++  type: RelaxedAtomicBool
++  value: false
++  mirror: always
++
++# Camoufox: throttle invisible CSS animation ticks in headless mode
++- name: layout.camoufox.suppress_css_animations
++  type: RelaxedAtomicBool
++  value: false
++  mirror: always
++
++# Camoufox: throttle periodic invisible layout/intersection ticks (ms) when skip_paint is true
++- name: layout.camoufox.throttle_invisible_layout_ms
++  type: RelaxedAtomicUint32
++  value: 0
++  mirror: always
++
+ - name: layout.css.tree-counting-functions.enabled
+   type: RelaxedAtomicBool
+   value: true
+@@ -18824,6 +18842,12 @@
+ 
+ # Pref to block mixed scripts (fonts, plugin content, scripts, stylesheets,
+ # iframes, websockets, XHR).
++# Camoufox: isolate HSTS storage keys by userContextId for multi-account sharing
++- name: security.hsts.isolate_by_user_context
++  type: RelaxedAtomicBool
++  value: false
++  mirror: always
++
+ - name: security.mixed_content.block_active_content
+   type: bool
+   value: @IS_ANDROID@
+diff --git a/netwerk/protocol/http/HttpBaseChannel.cpp b/netwerk/protocol/http/HttpBaseChannel.cpp
+index 65b731a68c..a876688ba4 100644
+--- a/netwerk/protocol/http/HttpBaseChannel.cpp
++++ b/netwerk/protocol/http/HttpBaseChannel.cpp
+@@ -37,6 +37,7 @@
+ #include "mozilla/Tokenizer.h"
+ #include "mozilla/browser/NimbusFeatures.h"
+ #include "mozilla/dom/BrowsingContext.h"
++#include "mozilla/dom/NavigatorManager.h"
+ #include "mozilla/dom/CanonicalBrowsingContext.h"
+ #include "mozilla/dom/ContentChild.h"
+ #include "mozilla/dom/Document.h"
+@@ -401,9 +402,20 @@ nsresult HttpBaseChannel::Init(nsIURI* aURI, uint32_t aCaps,
+     mLoadInfo->GetAssociatedBrowsingContext(getter_AddRefs(browsingContext));
+   }
+ 
++  nsAutoCString perContextAcceptLang;
++  if (mLoadInfo) {
++    const uint32_t ucid = mLoadInfo->GetOriginAttributes().mUserContextId;
++    nsAutoString storedAL;
++    if (ucid != 0 &&
++        mozilla::dom::NavigatorManager::GetAcceptLanguage(ucid, storedAL)) {
++      CopyUTF16toUTF8(storedAL, perContextAcceptLang);
++    }
++  }
+   const nsCString& languageOverride =
+-      browsingContext ? browsingContext->Top()->GetLanguageOverride()
+-                      : EmptyCString();
++      !perContextAcceptLang.IsEmpty()
++          ? static_cast<const nsCString&>(perContextAcceptLang)
++          : (browsingContext ? browsingContext->Top()->GetLanguageOverride()
++                             : EmptyCString());
+ 
+   rv = gHttpHandler->AddStandardRequestHeaders(
+       &mRequestHead, aURI, isHTTPS, contentPolicyType,
+diff --git a/security/manager/ssl/DataStorageManager.cpp b/security/manager/ssl/DataStorageManager.cpp
+index 0a4e4ab286..2b5a0c4bcd 100644
+--- a/security/manager/ssl/DataStorageManager.cpp
++++ b/security/manager/ssl/DataStorageManager.cpp
+@@ -5,6 +5,7 @@
+ #include "DataStorageManager.h"
+ 
+ #include "MainThreadUtils.h"
++#include "mozilla/Preferences.h"
+ #include "nsIMemoryReporter.h"
+ #include "nsString.h"
+ 
+@@ -31,12 +32,20 @@ DataStorageManager::Get(nsIDataStorageManager::DataStorage aDataStorage,
+   }
+   nsAutoString filename;
+   size_t valueLength = 1024;
++  nsCOMPtr<nsIDataStorage>* cacheSlot = nullptr;
++  const bool allowSharedReuse = Preferences::GetBool(
++      "fission.camoufox.share_user_context_process", false);
+   switch (aDataStorage) {
+     case nsIDataStorageManager::AlternateServices:
+-      if (mAlternateServicesCreated) {
++      if (mAlternateServices) {
++        if (allowSharedReuse) {
++          nsCOMPtr<nsIDataStorage> copy = mAlternateServices;
++          copy.forget(aResult);
++          return NS_OK;
++        }
+         return NS_ERROR_ALREADY_INITIALIZED;
+       }
+-      mAlternateServicesCreated = true;
++      cacheSlot = &mAlternateServices;
+       filename.Assign(u"AlternateServices"_ns);
+       break;
+     case nsIDataStorageManager::ClientAuthRememberList:
+@@ -47,10 +56,15 @@ DataStorageManager::Get(nsIDataStorageManager::DataStorage aDataStorage,
+       filename.Assign(u"ClientAuthRememberList"_ns);
+       break;
+     case nsIDataStorageManager::SiteSecurityServiceState:
+-      if (mSiteSecurityServiceStateCreated) {
++      if (mSiteSecurityServiceState) {
++        if (allowSharedReuse) {
++          nsCOMPtr<nsIDataStorage> copy = mSiteSecurityServiceState;
++          copy.forget(aResult);
++          return NS_OK;
++        }
+         return NS_ERROR_ALREADY_INITIALIZED;
+       }
+-      mSiteSecurityServiceStateCreated = true;
++      cacheSlot = &mSiteSecurityServiceState;
+       filename.Assign(u"SiteSecurityServiceState"_ns);
+       // For most nsIDataStorage use cases, values can be quite long (1024
+       // bytes by default). For HSTS, much less information is stored, so save
+@@ -68,8 +82,13 @@ DataStorageManager::Get(nsIDataStorageManager::DataStorage aDataStorage,
+     default:
+       return NS_ERROR_INVALID_ARG;
+   }
+-  return make_data_storage(&filename, valueLength, &DataStorageMallocSizeOf,
+-                           &DataStorageMallocEnclosingSizeOf, aResult);
++  nsresult rv =
++      make_data_storage(&filename, valueLength, &DataStorageMallocSizeOf,
++                        &DataStorageMallocEnclosingSizeOf, aResult);
++  if (NS_SUCCEEDED(rv) && cacheSlot) {
++    *cacheSlot = *aResult;
++  }
++  return rv;
+ }
+ 
+ }  // namespace mozilla
+diff --git a/security/manager/ssl/DataStorageManager.h b/security/manager/ssl/DataStorageManager.h
+index 38551966fb..f7fa510797 100644
+--- a/security/manager/ssl/DataStorageManager.h
++++ b/security/manager/ssl/DataStorageManager.h
+@@ -5,6 +5,7 @@
+ #ifndef mozilla_DataStorageManager_h
+ #define mozilla_DataStorageManager_h
+ 
++#include "nsCOMPtr.h"
+ #include "nsIDataStorage.h"
+ 
+ namespace mozilla {
+@@ -17,9 +18,9 @@ class DataStorageManager final : public nsIDataStorageManager {
+  private:
+   ~DataStorageManager() = default;
+ 
+-  bool mAlternateServicesCreated = false;
++  nsCOMPtr<nsIDataStorage> mAlternateServices;
+   bool mClientAuthRememberListCreated = false;
+-  bool mSiteSecurityServiceStateCreated = false;
++  nsCOMPtr<nsIDataStorage> mSiteSecurityServiceState;
+   bool mSiteIntegrityServiceStateCreated = false;
+ };
+ 
+diff --git a/security/manager/ssl/nsSiteSecurityService.cpp b/security/manager/ssl/nsSiteSecurityService.cpp
+index 9b259fd3ed..b980be6de2 100644
+--- a/security/manager/ssl/nsSiteSecurityService.cpp
++++ b/security/manager/ssl/nsSiteSecurityService.cpp
+@@ -10,6 +10,7 @@
+ #include "mozilla/LinkedList.h"
+ #include "mozilla/Logging.h"
+ #include "mozilla/StaticPrefs_network.h"
++#include "mozilla/StaticPrefs_security.h"
+ #include "mozilla/StaticPrefs_test.h"
+ #include "mozilla/Tokenizer.h"
+ #include "mozilla/dom/PContent.h"
+@@ -246,10 +247,12 @@ static void GetOldStorageKey(const nsACString& hostname,
+                              /*out*/ nsAutoCString& storageKey) {
+   storageKey = hostname;
+ 
+-  // Don't isolate by userContextId.
++  // Don't isolate by userContextId unless requested.
+   OriginAttributes originAttributesNoUserContext = aOriginAttributes;
+-  originAttributesNoUserContext.mUserContextId =
+-      nsIScriptSecurityManager::DEFAULT_USER_CONTEXT_ID;
++  if (!StaticPrefs::security_hsts_isolate_by_user_context()) {
++    originAttributesNoUserContext.mUserContextId =
++        nsIScriptSecurityManager::DEFAULT_USER_CONTEXT_ID;
++  }
+   nsAutoCString originAttributesSuffix;
+   originAttributesNoUserContext.CreateSuffix(originAttributesSuffix);
+   storageKey.Append(originAttributesSuffix);
+@@ -261,10 +264,12 @@ static void GetNormalizedStorageKey(const nsACString& hostname,
+                                     /*out*/ nsAutoCString& storageKey) {
+   storageKey = hostname;
+ 
+-  // Don't isolate by userContextId.
++  // Don't isolate by userContextId unless requested.
+   OriginAttributes originAttributesNoUserContext = aOriginAttributes;
+-  originAttributesNoUserContext.mUserContextId =
+-      nsIScriptSecurityManager::DEFAULT_USER_CONTEXT_ID;
++  if (!StaticPrefs::security_hsts_isolate_by_user_context()) {
++    originAttributesNoUserContext.mUserContextId =
++        nsIScriptSecurityManager::DEFAULT_USER_CONTEXT_ID;
++  }
+   NormalizePartitionKey(originAttributesNoUserContext.mPartitionKey);
+   nsAutoCString originAttributesSuffix;
+   originAttributesNoUserContext.CreateSuffix(originAttributesSuffix);
+diff --git a/widget/headless/HeadlessWidget.cpp b/widget/headless/HeadlessWidget.cpp
+index 0979e7f0a4..939caa1050 100644
+--- a/widget/headless/HeadlessWidget.cpp
++++ b/widget/headless/HeadlessWidget.cpp
+@@ -147,8 +147,10 @@ void HeadlessWidget::RaiseWindow() {
+     return;
+   }
+ 
+-  // Deactivate the last active window.
+-  if (activeWindow && activeWindow->mWidgetListener) {
++  // Deactivate the last active window unless multi-account headless windows stay independently active.
++  if (activeWindow && activeWindow->mWidgetListener &&
++      !Preferences::GetBool("fission.camoufox.share_user_context_process",
++                            false)) {
+     activeWindow->mWidgetListener->WindowDeactivated();
+   }
+ 

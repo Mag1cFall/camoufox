@@ -1,0 +1,25 @@
+--- a/remote/shared/Realm.sys.mjs
++++ b/remote/shared/Realm.sys.mjs
+@@ -12,7 +12,9 @@
+ ChromeUtils.defineLazyGetter(lazy, "dbg", () => {
+   // eslint-disable-next-line mozilla/reject-globalThis-modification
+   lazy.addDebuggerToGlobal(globalThis);
+-  return new Debugger();
++  const dbg = new Debugger();
++  dbg.invisibleToContent = true;
++  return dbg;
+ });
+ 
+ /**
+@@ -252,7 +254,10 @@
+   }
+ 
+   #enableRealmAutomationFeatures() {
+-    if (!this.#realmAutomationFeaturesEnabled) {
++    if (
++      !this.#realmAutomationFeaturesEnabled &&
++      (this.#isSandbox || this.#window.isChromeWindow)
++    ) {
+       lazy.dbg.enableAsyncStack(this.#globalObject);
+       lazy.dbg.enableUnlimitedStacksCapturing(this.#globalObject);
+       this.#realmAutomationFeaturesEnabled = true;

@@ -1,0 +1,415 @@
+diff --git a/layout/base/nsRefreshDriver.cpp b/layout/base/nsRefreshDriver.cpp
+--- a/layout/base/nsRefreshDriver.cpp
++++ b/layout/base/nsRefreshDriver.cpp
+@@ -65,6 +65,7 @@
+ #include "mozilla/dom/ContentChild.h"
+ #include "mozilla/dom/Document.h"
+ #include "mozilla/dom/DocumentInlines.h"
++#include "mozilla/dom/RoverfoxStorageManager.h"
+ #include "mozilla/dom/DocumentTimeline.h"
+ #include "mozilla/dom/Event.h"
+ #include "mozilla/dom/HTMLVideoElement.h"
+@@ -1159,6 +1160,156 @@
+   bool mIsTicking = false;
+ };
+ 
++// Camoufox: per-userContextId high-resolution refresh timer supporting independent
++// 60-165 Hz refresh rates (roverfox.s.raf_hz_<ucid>) and 1 Hz idle throttling
++// (roverfox.s.raf_div_<ucid>) with immediate wakeup on divisor drop.
++class CamoufoxContextRefreshTimer final
++    : public SimpleTimerBasedRefreshDriverTimer {
++ public:
++  CamoufoxContextRefreshTimer(uint32_t aUcid, double aRateMs)
++      : SimpleTimerBasedRefreshDriverTimer(aRateMs), mUcid(aUcid) {
++    RegisterTimer(this);
++  }
++
++  ~CamoufoxContextRefreshTimer() override {
++    UnregisterTimer(this);
++    StopTimer();
++  }
++
++  static double ComputeRateMs(uint32_t aUcid, bool* aFound) {
++    uint32_t hz = 0;
++    uint32_t div = 1;
++    const bool hasHz =
++        dom::RoverfoxStorageManager::GetUint("raf_hz_", aUcid, hz) && hz > 0;
++    const bool hasDiv =
++        dom::RoverfoxStorageManager::GetUint("raf_div_", aUcid, div) && div > 0;
++    if (!hasHz && !hasDiv) {
++      if (aFound) *aFound = false;
++      return 1000.0 / 60.0;
++    }
++    if (aFound) *aFound = true;
++    if (!hasHz) {
++      int32_t prefRate = Preferences::GetInt("layout.frame_rate", 60);
++      hz = prefRate > 0 ? uint32_t(prefRate) : 60u;
++    }
++    if (!hasDiv || div < 1) {
++      div = 1;
++    }
++    return (1000.0 / double(hz)) * double(div);
++  }
++
++  void UpdateRateFromPrefs() {
++    bool found = false;
++    const double newRate = ComputeRateMs(mUcid, &found);
++    if (!found) {
++      return;
++    }
++    const double oldRate = mRateMilliseconds;
++    if (newRate == oldRate) {
++      return;
++    }
++    SetRate(newRate);
++    // If transitioning from slow idle (e.g. 1 Hz) to active (60-165 Hz), wake
++    // immediately within one active frame instead of waiting out the idle sleep.
++    if (mIsTicking && newRate < oldRate && mTimer) {
++      const TimeStamp now = TimeStamp::Now();
++      TimeDuration remaining =
++          mTargetTime > now ? (mTargetTime - now) : TimeDuration(0);
++      if (remaining > mRateDuration) {
++        mTimer->Cancel();
++        mTargetTime = now + mRateDuration;
++        mTimer->InitHighResolutionWithNamedFuncCallback(
++            ContextTimerTick, this, mRateDuration, nsITimer::TYPE_ONE_SHOT,
++            "CamoufoxContextRefreshTimer::Wake"_ns);
++      }
++    }
++  }
++
++  static void ClearRegistry() {
++    if (sPrefCallbackRegistered) {
++      Preferences::UnregisterPrefixCallback(PrefChanged, "roverfox.s.raf_div_");
++      Preferences::UnregisterPrefixCallback(PrefChanged, "roverfox.s.raf_hz_");
++      sPrefCallbackRegistered = false;
++    }
++    sActiveTimers.Clear();
++  }
++
++ protected:
++  void StartTimer() override {
++    mIsTicking = true;
++    mLastFireTime = TimeStamp::Now();
++    mLastFireId = VsyncId();
++    mTargetTime = mLastFireTime + mRateDuration;
++    mTimer->InitHighResolutionWithNamedFuncCallback(
++        ContextTimerTick, this, mRateDuration, nsITimer::TYPE_ONE_SHOT,
++        "CamoufoxContextRefreshTimer::StartTimer"_ns);
++  }
++
++  void StopTimer() override {
++    mIsTicking = false;
++    if (mTimer) {
++      mTimer->Cancel();
++    }
++  }
++
++  void ScheduleNextTick(TimeStamp aNowTime) override {
++    UpdateRateFromPrefs();
++    const TimeStamp realNow = TimeStamp::Now();
++    TimeStamp nextTarget = mTargetTime + mRateDuration;
++    if (nextTarget <= realNow) {
++      nextTarget = realNow + mRateDuration;
++    }
++    TimeDuration delay = nextTarget - realNow;
++    if (delay < TimeDuration::FromMilliseconds(1.0)) {
++      delay = TimeDuration::FromMilliseconds(1.0);
++    }
++    mTargetTime = nextTarget;
++    mTimer->InitHighResolutionWithNamedFuncCallback(
++        ContextTimerTick, this, delay, nsITimer::TYPE_ONE_SHOT,
++        "CamoufoxContextRefreshTimer::ScheduleNextTick"_ns);
++  }
++
++  bool IsTicking() const override { return mIsTicking; }
++
++ private:
++  static void ContextTimerTick(nsITimer* /*aTimer*/, void* aClosure) {
++    RefPtr<CamoufoxContextRefreshTimer> timer =
++        static_cast<CamoufoxContextRefreshTimer*>(aClosure);
++    const TimeStamp now = TimeStamp::Now();
++    TimeStamp vsyncTime = timer->mTargetTime;
++    if (vsyncTime.IsNull() || vsyncTime > now) {
++      vsyncTime = now;
++    } else if ((now - vsyncTime) > timer->mRateDuration) {
++      vsyncTime = now;
++      timer->mTargetTime = now;
++    }
++    timer->Tick(VsyncId(), vsyncTime);
++  }
++  static void PrefChanged(const char* aPref, void* aClosure) {
++    for (CamoufoxContextRefreshTimer* t : sActiveTimers) {
++      t->UpdateRateFromPrefs();
++    }
++  }
++
++  static void RegisterTimer(CamoufoxContextRefreshTimer* aTimer) {
++    if (!sPrefCallbackRegistered) {
++      Preferences::RegisterPrefixCallback(PrefChanged, "roverfox.s.raf_div_");
++      Preferences::RegisterPrefixCallback(PrefChanged, "roverfox.s.raf_hz_");
++      sPrefCallbackRegistered = true;
++    }
++    sActiveTimers.AppendElement(aTimer);
++  }
++
++  static void UnregisterTimer(CamoufoxContextRefreshTimer* aTimer) {
++    sActiveTimers.RemoveElement(aTimer);
++  }
++
++  uint32_t mUcid;
++  bool mIsTicking = false;
++  static inline nsTArray<CamoufoxContextRefreshTimer*> sActiveTimers;
++  static inline bool sPrefCallbackRegistered = false;
++};
++
+ }  // namespace mozilla
+ 
+ static StaticRefPtr<RefreshDriverTimer> sRegularRateTimer;
+@@ -1315,6 +1466,7 @@
+ void nsRefreshDriver::Shutdown() {
+   MOZ_ASSERT(NS_IsMainThread());
+   // clean up our timers
++  CamoufoxContextRefreshTimer::ClearRegistry();
+   sRegularRateTimer = nullptr;
+   sRegularRateTimerList = nullptr;
+   sThrottledRateTimer = nullptr;
+@@ -1376,6 +1528,22 @@
+       StaticPrefs::layout_visibility_min_recompute_interval_ms());
+ }
+ 
++bool nsRefreshDriver::ShouldSkipHeadlessPaint() const {
++  if (!mPresContext || mPresContext->IsChrome() ||
++      !StaticPrefs::layout_camoufox_skip_paint()) {
++    return false;
++  }
++  // Keep painting normally until FCP is recorded and LCP has finalized.
++  if (!mPresContext->HadFirstContentfulPaint()) {
++    return false;
++  }
++  if (StaticPrefs::dom_enable_largest_contentful_paint() &&
++      !mPresContext->HasStoppedGeneratingLCP()) {
++    return false;
++  }
++  return true;
++}
++
+ RefreshDriverTimer* nsRefreshDriver::ChooseTimer() {
+   if (mThrottled) {
+     if (!sThrottledRateTimer) {
+@@ -1386,6 +1554,23 @@
+     return sThrottledRateTimer;
+   }
+ 
++  if (mPresContext && !mPresContext->IsChrome()) {
++    const uint32_t ucid =
++        dom::RoverfoxStorageManager::UserContextId(mPresContext->Document());
++    bool hasContextRate = false;
++    const double rateMs =
++        CamoufoxContextRefreshTimer::ComputeRateMs(ucid, &hasContextRate);
++    if (hasContextRate) {
++      if (!mContextTimer) {
++        mContextTimer = MakeRefPtr<CamoufoxContextRefreshTimer>(ucid, rateMs);
++      } else {
++        static_cast<CamoufoxContextRefreshTimer*>(mContextTimer.get())
++            ->UpdateRateFromPrefs();
++      }
++      return mContextTimer.get();
++    }
++  }
++
+   if (!mOwnTimer) {
+     CreateVsyncRefreshTimer();
+   }
+@@ -1984,6 +2169,9 @@
+ }
+ 
+ bool nsRefreshDriver::ShouldKeepTimerRunningAfterPageLoad() {
++  if (ShouldSkipHeadlessPaint()) {
++    return false;
++  }
+   if (mHasExceededAfterLoadTickPeriod ||
+       !StaticPrefs::layout_keep_ticking_after_load_ms() || mThrottled ||
+       mTestControllingRefreshes || !XRE_IsContentProcess() ||
+@@ -2368,6 +2556,40 @@
+     return;
+   }
+ 
++  const bool isContent = mPresContext && !mPresContext->IsChrome();
++  const bool skipPaint = ShouldSkipHeadlessPaint();
++  uint32_t idleThrottleMs = 0;
++  if (isContent) {
++    const uint32_t ucid =
++        dom::RoverfoxStorageManager::UserContextId(mPresContext->Document());
++    if (!dom::RoverfoxStorageManager::GetUint("idle_throttle_ms_", ucid,
++                                              idleThrottleMs)) {
++      idleThrottleMs = 0;
++    }
++  }
++  const bool throttleIdle = isContent && idleThrottleMs > 0;
++  if (throttleIdle && !HasObservers() && mEarlyRunners.IsEmpty() &&
++      !mPresContext->NeedsMoreTicksForUserInput()) {
++    EnumSet<RenderingPhase, uint16_t> skippable;
++    if (skipPaint) {
++      skippable += RenderingPhase::Paint;
++    }
++    if (!mLastIdleAnimTick.IsNull() &&
++        (aNowTime - mLastIdleAnimTick).ToMilliseconds() <
++            double(idleThrottleMs)) {
++      skippable += RenderingPhase::UpdateAnimationsAndSendEvents;
++    }
++    if (!mLastIdleLayoutTick.IsNull() &&
++        (aNowTime - mLastIdleLayoutTick).ToMilliseconds() <
++            double(idleThrottleMs)) {
++      skippable += RenderingPhase::Layout;
++      skippable += RenderingPhase::UpdateIntersectionObservations;
++    }
++    if ((mRenderingPhasesNeeded - skippable).isEmpty()) {
++      return;
++    }
++  }
++
+   AUTO_PROFILER_LABEL_RELEVANT_FOR_JS("RefreshDriver tick", LAYOUT);
+ 
+   nsAutoCString profilerStr;
+@@ -2464,6 +2686,12 @@
+       });
+ 
+   // Step 11. For each doc of docs, update animations and send events for doc.
++  if (!throttleIdle || mLastIdleAnimTick.IsNull() ||
++      (aNowTime - mLastIdleAnimTick).ToMilliseconds() >=
++          double(idleThrottleMs)) {
++    if (throttleIdle) {
++      mLastIdleAnimTick = aNowTime;
++    }
+   RunRenderingPhase(RenderingPhase::UpdateAnimationsAndSendEvents,
+                     [&](Document& aDoc) MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+                       if (aDoc.HasAnimationController()) {
+@@ -2490,6 +2718,7 @@
+                         dispatcher->DispatchEvents();
+                       }
+                     });
++  }
+ 
+   // Step 12. For each doc of docs, run the fullscreen steps for doc.
+   RunRenderingPhase(RenderingPhase::FullscreenSteps,
+@@ -2528,6 +2757,14 @@
+     mRenderingPhasesNeeded += RenderingPhase::UpdateIntersectionObservations;
+   }
+ 
++  const bool runPeriodicLayout =
++      !throttleIdle || mLastIdleLayoutTick.IsNull() ||
++      (aNowTime - mLastIdleLayoutTick).ToMilliseconds() >=
++          double(idleThrottleMs);
++  if (runPeriodicLayout) {
++    if (throttleIdle) {
++      mLastIdleLayoutTick = aNowTime;
++    }
+   // Steps 16 and 17.
+   RunRenderingPhase(
+       RenderingPhase::Layout,
+@@ -2535,6 +2772,7 @@
+         MOZ_KnownLive(aDoc)
+             .DetermineProximityToViewportAndNotifyResizeObservers();
+       });
++  }
+   if (MOZ_UNLIKELY(!mPresContext || !mPresContext->GetPresShell())) {
+     return StopTimer();
+   }
+@@ -2547,7 +2785,7 @@
+ 
+   // Recompute approximate frame visibility if it's necessary and enough time
+   // has passed since the last time we did it.
+-  if (mNeedToRecomputeVisibility && !mThrottled &&
++  if (!skipPaint && mNeedToRecomputeVisibility && !mThrottled &&
+       aNowTime >= mNextRecomputeVisibilityTick &&
+       !presShell->IsPaintingSuppressed()) {
+     mNextRecomputeVisibilityTick = aNowTime + mMinRecomputeVisibilityInterval;
+@@ -2565,16 +2803,20 @@
+ 
+   // Step 19. For each doc of docs, run the update intersection observations
+   // steps for doc.
+-  RunRenderingPhase(
+-      RenderingPhase::UpdateIntersectionObservations,
+-      [&](Document& aDoc) { aDoc.UpdateIntersections(aNowTime); });
++  if (runPeriodicLayout) {
++    RunRenderingPhase(
++        RenderingPhase::UpdateIntersectionObservations,
++        [&](Document& aDoc) { aDoc.UpdateIntersections(aNowTime); });
++  }
+ 
+   // Notify display flush observers (like a11y).
+   if (!TickObserverArray(2, aNowTime)) {
+     return StopTimer();
+   }
+ 
+-  UpdateAnimatedImages(previousRefresh, aNowTime);
++  if (!throttleIdle || runPeriodicLayout) {
++    UpdateAnimatedImages(previousRefresh, aNowTime);
++  }
+ 
+   bool painted = false;
+   RunRenderingPhaseLegacy(
+@@ -2593,7 +2835,9 @@
+ 
+   // This needs to happen after DL building since we rely on the raster scales
+   // being stored in nsSubDocumentFrame.
+-  UpdateRemoteFrameEffects();
++  if (!skipPaint) {
++    UpdateRemoteFrameEffects();
++  }
+ 
+ #ifndef ANDROID /* bug 1142079 */
+   mozilla::glean::layout::refresh_driver_tick.AccumulateRawDuration(
+@@ -2612,7 +2856,7 @@
+     SchedulePaint();
+   }
+ 
+-  if (painted && sPendingIdleTasks) {
++  if ((painted || skipPaint) && sPendingIdleTasks) {
+     UniquePtr<AutoTArray<RefPtr<Task>, 8>> tasks(sPendingIdleTasks.forget());
+     for (RefPtr<Task>& taskWithDelay : *tasks) {
+       TaskController::Get()->AddTask(taskWithDelay.forget());
+@@ -2621,6 +2865,9 @@
+ }
+ 
+ bool nsRefreshDriver::PaintIfNeeded() {
++  if (ShouldSkipHeadlessPaint()) {
++    return false;
++  }
+   if (mThrottled) {
+     return false;
+   }
+@@ -3068,6 +3315,7 @@
+   MOZ_ASSERT(NS_IsMainThread());
+ 
+   StopTimer();
++  mContextTimer = nullptr;
+ 
+   mEarlyRunners.Clear();
+ 
+diff --git a/layout/base/nsRefreshDriver.h b/layout/base/nsRefreshDriver.h
+index 0f32b4c90f..7210c9f217 100644
+--- a/layout/base/nsRefreshDriver.h
++++ b/layout/base/nsRefreshDriver.h
+@@ -478,9 +478,11 @@ class nsRefreshDriver final : public mozilla::layers::TransactionIdAllocator,
+     return mPendingTransactions.Length() >= 2;
+   }
+ 
++  bool ShouldSkipHeadlessPaint() const;
+   mozilla::RefreshDriverTimer* ChooseTimer();
+   mozilla::RefreshDriverTimer* mActiveTimer;
+   RefPtr<mozilla::RefreshDriverTimer> mOwnTimer;
++  RefPtr<mozilla::RefreshDriverTimer> mContextTimer;
+   mozilla::UniquePtr<mozilla::ProfileChunkedBuffer> mRefreshTimerStartedCause;
+ 
+   // nsPresContext passed in constructor and unset in Disconnect.
+@@ -550,6 +552,8 @@ class nsRefreshDriver final : public mozilla::layers::TransactionIdAllocator,
+   mozilla::TimeStamp mTickVsyncTime;
+   mozilla::TimeStamp mNextThrottledFrameRequestTick;
+   mozilla::TimeStamp mNextRecomputeVisibilityTick;
++  mozilla::TimeStamp mLastIdleAnimTick;
++  mozilla::TimeStamp mLastIdleLayoutTick;
+   mozilla::TimeStamp mBeforeFirstContentfulPaintTimerRunningLimit;
+ 
+   // The "Update the rendering" phases we need to run on our documents.
